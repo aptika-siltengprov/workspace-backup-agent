@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -129,7 +130,7 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		return err
+		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 	logger.Info("listening for triggers", "addr", ln.Addr().String(), "mode", cfg.AgentMode)
 
@@ -153,6 +154,6 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 	case err := <-errCh:
 		cancelJobs()
 		srv.wg.Wait()
-		return err
+		return fmt.Errorf("serve http: %w", err)
 	}
 }
