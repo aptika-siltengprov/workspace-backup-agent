@@ -239,29 +239,10 @@ func (c *Client) CompleteMultipartUpload(ctx context.Context, jobID string, part
 // AbortMultipartUpload calls POST /api/backup-jobs/:id/multipart-uploads/abort, treating 200 and 409 as benign.
 func (c *Client) AbortMultipartUpload(ctx context.Context, jobID string) error {
 	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/multipart-uploads/abort"
-	idemKey, err := newUUIDv4()
-	if err != nil {
-		return err
-	}
-	return c.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := c.newAuthJSONRequest(ctx, http.MethodPost, endpoint, []byte("{}"))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Idempotency-Key", idemKey)
-		return req, nil
-	}, func(resp *http.Response) (bool, error) {
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict {
-			return false, nil
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			return true, &StatusError{Operation: "multipart-uploads/abort", StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
-		}
-		return false, &StatusError{Operation: "multipart-uploads/abort", StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
-	})
+	return c.doJSONPostWithIdempotency(ctx, "multipart-uploads/abort", endpoint, []byte("{}"), nil, http.StatusConflict)
 }
 
-func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any) error {
+func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any, extraOK ...int) error {
 	idemKey, err := newUUIDv4()
 	if err != nil {
 		return err
@@ -274,8 +255,17 @@ func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint str
 		req.Header.Set("Idempotency-Key", idemKey)
 		return req, nil
 	}, func(resp *http.Response) (bool, error) {
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if out != nil {
+		isOK := resp.StatusCode >= 200 && resp.StatusCode < 300
+		if !isOK {
+			for _, code := range extraOK {
+				if resp.StatusCode == code {
+					isOK = true
+					break
+				}
+			}
+		}
+		if isOK {
+			if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 					return false, fmt.Errorf("decode %s response: %w", op, err)
 				}

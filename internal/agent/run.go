@@ -76,7 +76,12 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 		return fmt.Errorf("hash backup output file: %w", err)
 	}
 
-	if err := uploadArchive(ctx, cfg, client, logger, jobID, outputFile, info.Size(), digest); err != nil {
+	if err := uploadArchive(ctx, cfg, client, logger, archiveUpload{
+		jobID:      jobID,
+		outputFile: outputFile,
+		size:       info.Size(),
+		digest:     digest,
+	}); err != nil {
 		return err
 	}
 
@@ -95,59 +100,66 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 	return nil
 }
 
-func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID, outputFile string, size int64, digest string) error {
+type archiveUpload struct {
+	jobID      string
+	outputFile string
+	size       int64
+	digest     string
+}
+
+func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload) error {
 	storageType := cfg.StorageType
 	if storageType == "" {
 		storageType = "auto"
 	}
 
 	if storageType == "local" {
-		return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+		return uploadLocalFile(ctx, cfg, client, up)
 	}
 
-	if cfg.S3MultipartThresholdBytes > 0 && size > cfg.S3MultipartThresholdBytes {
-		return uploadS3Multipart(ctx, cfg, client, logger, jobID, outputFile, size, digest, storageType)
+	if cfg.S3MultipartThresholdBytes > 0 && up.size > cfg.S3MultipartThresholdBytes {
+		return uploadS3Multipart(ctx, cfg, client, logger, up, storageType)
 	}
 
-	grant, err := client.RequestUploadURL(ctx, jobID, protocol.UploadURLRequest{
+	grant, err := client.RequestUploadURL(ctx, up.jobID, protocol.UploadURLRequest{
 		FileName:      cfg.BackupFileName,
 		ContentType:   cfg.ContentType,
-		ContentLength: size,
-		SHA256:        digest,
+		ContentLength: up.size,
+		SHA256:        up.digest,
 	})
 	if err != nil {
 		var statusErr *protocol.StatusError
 		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
-			logger.Info("s3 upload-url rejected with 400; falling back to local upload", "job_id", jobID)
-			return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+			logger.Info("s3 upload-url rejected with 400; falling back to local upload", "job_id", up.jobID)
+			return uploadLocalFile(ctx, cfg, client, up)
 		}
 		return fmt.Errorf("request upload url: %w", err)
 	}
 
-	f, err := os.Open(outputFile)
+	f, err := os.Open(up.outputFile)
 	if err != nil {
 		return fmt.Errorf("open backup output file for upload: %w", err)
 	}
 	defer f.Close()
 
-	if err := client.UploadToS3(ctx, grant, f, size); err != nil {
+	if err := client.UploadToS3(ctx, grant, f, up.size); err != nil {
 		return fmt.Errorf("upload to s3: %w", err)
 	}
 	return nil
 }
 
-func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID, outputFile string, size int64, digest, storageType string) error {
-	err := client.InitiateMultipartUpload(ctx, jobID, protocol.UploadURLRequest{
+func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload, storageType string) error {
+	err := client.InitiateMultipartUpload(ctx, up.jobID, protocol.UploadURLRequest{
 		FileName:      cfg.BackupFileName,
 		ContentType:   cfg.ContentType,
-		ContentLength: size,
-		SHA256:        digest,
+		ContentLength: up.size,
+		SHA256:        up.digest,
 	})
 	if err != nil {
 		var statusErr *protocol.StatusError
 		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
-			logger.Info("s3 multipart-uploads rejected with 400; falling back to local upload", "job_id", jobID)
-			return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+			logger.Info("s3 multipart-uploads rejected with 400; falling back to local upload", "job_id", up.jobID)
+			return uploadLocalFile(ctx, cfg, client, up)
 		}
 		return fmt.Errorf("initiate multipart upload: %w", err)
 	}
@@ -155,12 +167,12 @@ func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.
 	abortOnErr := func() {
 		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if abortErr := client.AbortMultipartUpload(abortCtx, jobID); abortErr != nil {
-			logger.Warn("failed to abort multipart upload", "job_id", jobID, "error", abortErr)
+		if abortErr := client.AbortMultipartUpload(abortCtx, up.jobID); abortErr != nil {
+			logger.Warn("failed to abort multipart upload", "job_id", up.jobID, "error", abortErr)
 		}
 	}
 
-	f, err := os.Open(outputFile)
+	f, err := os.Open(up.outputFile)
 	if err != nil {
 		abortOnErr()
 		return fmt.Errorf("open backup output file for multipart upload: %w", err)
@@ -174,12 +186,12 @@ func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.
 
 	var completed []protocol.CompletedPart
 	partNum := 1
-	for offset := int64(0); offset < size; offset += partSize {
+	for offset := int64(0); offset < up.size; offset += partSize {
 		curSize := partSize
-		if offset+curSize > size {
-			curSize = size - offset
+		if offset+curSize > up.size {
+			curSize = up.size - offset
 		}
-		etag, err := uploadMultipartPartWithRetry(ctx, client, jobID, partNum, f, offset, curSize)
+		etag, err := uploadMultipartPartWithRetry(ctx, client, up.jobID, partNum, f, offset, curSize)
 		if err != nil {
 			abortOnErr()
 			return fmt.Errorf("upload multipart part %d: %w", partNum, err)
@@ -188,7 +200,7 @@ func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.
 		partNum++
 	}
 
-	if err := client.CompleteMultipartUpload(ctx, jobID, completed); err != nil {
+	if err := client.CompleteMultipartUpload(ctx, up.jobID, completed); err != nil {
 		abortOnErr()
 		return fmt.Errorf("complete multipart upload: %w", err)
 	}
@@ -217,14 +229,14 @@ func uploadMultipartPartWithRetry(ctx context.Context, client *protocol.Client, 
 	return "", lastErr
 }
 
-func uploadLocalFile(ctx context.Context, cfg config.Config, client *protocol.Client, jobID, outputFile string, size int64, digest string) error {
-	f, err := os.Open(outputFile)
+func uploadLocalFile(ctx context.Context, cfg config.Config, client *protocol.Client, up archiveUpload) error {
+	f, err := os.Open(up.outputFile)
 	if err != nil {
 		return fmt.Errorf("open backup output file for local upload: %w", err)
 	}
 	defer f.Close()
 
-	if err := client.UploadLocal(ctx, jobID, cfg.BackupFileName, cfg.ContentType, digest, f, size); err != nil {
+	if err := client.UploadLocal(ctx, up.jobID, cfg.BackupFileName, cfg.ContentType, up.digest, f, up.size); err != nil {
 		return fmt.Errorf("upload local: %w", err)
 	}
 	return nil
