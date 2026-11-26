@@ -242,6 +242,29 @@ func (c *Client) AbortMultipartUpload(ctx context.Context, jobID string) error {
 	return c.doJSONPostWithIdempotency(ctx, "multipart-uploads/abort", endpoint, []byte("{}"), nil, http.StatusConflict)
 }
 
+// Heartbeat renews the lease for an in-progress backup job.
+func (c *Client) Heartbeat(ctx context.Context, jobID string) error {
+	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/heartbeat"
+	req, err := c.newAuthJSONRequest(ctx, http.MethodPost, endpoint, []byte("{}"))
+	if err != nil {
+		return fmt.Errorf("build heartbeat request: %w", err)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("heartbeat request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	return &StatusError{
+		Operation:  "heartbeat",
+		StatusCode: resp.StatusCode,
+		Body:       logging.Redact(readErrorBody(resp.Body)),
+	}
+}
+
 func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any, extraOK ...int) error {
 	idemKey, err := newUUIDv4()
 	if err != nil {

@@ -198,3 +198,42 @@ func TestLoadStorageType(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadHeartbeatInterval(t *testing.T) {
+	baseEnv := func(val string) func(string) string {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "http://localhost:8080",
+			"BACKUP_KEY":         "k",
+			"BACKUP_COMMAND":     "echo hi",
+		}
+		if val != "" {
+			env["HEARTBEAT_INTERVAL"] = val
+		}
+		return func(k string) string { return env[k] }
+	}
+
+	cfg, err := config.Load("run", baseEnv(""), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("unexpected error for default HEARTBEAT_INTERVAL: %v", err)
+	}
+	if cfg.HeartbeatInterval != 5*time.Minute {
+		t.Fatalf("got HeartbeatInterval=%v, want 5m", cfg.HeartbeatInterval)
+	}
+
+	cfg, err = config.Load("run", baseEnv("250ms"), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("unexpected error for HEARTBEAT_INTERVAL=250ms: %v", err)
+	}
+	if cfg.HeartbeatInterval != 250*time.Millisecond {
+		t.Fatalf("got HeartbeatInterval=%v, want 250ms", cfg.HeartbeatInterval)
+	}
+
+	for _, invalid := range []string{"0s", "-1s", "notaduration"} {
+		t.Run("invalid_"+invalid, func(t *testing.T) {
+			_, err := config.Load("run", baseEnv(invalid), time.Now().UTC())
+			if err == nil {
+				t.Fatalf("expected error for HEARTBEAT_INTERVAL=%q, got nil", invalid)
+			}
+		})
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -551,5 +552,208 @@ func TestRunOnceS3MultipartAutoFallbackToLocal(t *testing.T) {
 	}
 	if gotResult.Status != "success" {
 		t.Fatalf("result status = %q, want success", gotResult.Status)
+	}
+}
+
+func TestRunOnceHeartbeatPeriodicRenewal(t *testing.T) {
+	var hbCount atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-hb-ok"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-ok/heartbeat":
+			hbCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-ok/upload-url":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_url": srvURL + "/s3-put",
+				"method":     "PUT",
+				"headers":    map[string]string{},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/s3-put":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-ok/result":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cfg := config.Config{
+		MonitorURL:                srv.URL,
+		BackupKey:                 "k",
+		BackupCommand:             "sleep 0.15 && echo data > \"$BACKUP_OUTPUT_FILE\"",
+		BackupFileName:            "out.tar",
+		ContentType:               "application/octet-stream",
+		StorageType:               "s3",
+		TmpDir:                    t.TempDir(),
+		CommandTimeout:            5 * time.Second,
+		HeartbeatInterval:         30 * time.Millisecond,
+		S3MultipartThresholdBytes: 100 * 1024 * 1024,
+		S3PartSizeBytes:           5 * 1024 * 1024,
+	}
+
+	client := protocol.NewClient(srv.URL, "k", nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+
+	got := hbCount.Load()
+	if got < 3 {
+		t.Fatalf("heartbeat count = %d, want >= 3", got)
+	}
+
+	// Ensure no more heartbeats fire after RunOnce returns.
+	time.Sleep(80 * time.Millisecond)
+	if after := hbCount.Load(); after != got {
+		t.Fatalf("heartbeat continued after RunOnce returned: before=%d after=%d", got, after)
+	}
+}
+
+func TestRunOnceHeartbeat409CancelsJob(t *testing.T) {
+	var resultStatus atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-hb-409"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-409/heartbeat":
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-409/result":
+			var req protocol.ResultRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resultStatus.Store(req.Status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		MonitorURL:        srv.URL,
+		BackupKey:         "k",
+		BackupCommand:     "sleep 5",
+		BackupFileName:    "out.tar",
+		StorageType:       "s3",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    10 * time.Second,
+		HeartbeatInterval: 20 * time.Millisecond,
+	}
+
+	start := time.Now()
+	err := agent.RunOnce(context.Background(), cfg, protocol.NewClient(srv.URL, "k", nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("expected error when heartbeat returns 409, got nil")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("RunOnce took %v to cancel on 409, expected < 2s", elapsed)
+	}
+	if got, _ := resultStatus.Load().(string); got != "failed" {
+		t.Fatalf("result status = %q, want failed", got)
+	}
+}
+
+func TestRunOnceHeartbeatThreeFailuresCancelsJob(t *testing.T) {
+	var hbCount atomic.Int32
+	var resultStatus atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-hb-fail3"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-fail3/heartbeat":
+			hbCount.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-hb-fail3/result":
+			var req protocol.ResultRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resultStatus.Store(req.Status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		MonitorURL:        srv.URL,
+		BackupKey:         "k",
+		BackupCommand:     "sleep 5",
+		BackupFileName:    "out.tar",
+		StorageType:       "s3",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    10 * time.Second,
+		HeartbeatInterval: 20 * time.Millisecond,
+	}
+
+	start := time.Now()
+	err := agent.RunOnce(context.Background(), cfg, protocol.NewClient(srv.URL, "k", nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("expected error after 3 consecutive heartbeat failures, got nil")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("RunOnce took %v to cancel after 3 failures, expected < 2s", elapsed)
+	}
+	if got := hbCount.Load(); got != 3 {
+		t.Fatalf("heartbeat count = %d, want 3", got)
+	}
+	if got, _ := resultStatus.Load().(string); got != "failed" {
+		t.Fatalf("result status = %q, want failed", got)
+	}
+}
+
+func TestRunOnceGracefulShutdownReportsFailure(t *testing.T) {
+	var resultStatus atomic.Value
+	cmdStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-sig"})
+			close(cmdStarted)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-sig/heartbeat":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-sig/result":
+			var req protocol.ResultRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resultStatus.Store(req.Status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		MonitorURL:        srv.URL,
+		BackupKey:         "k",
+		BackupCommand:     "sleep 5",
+		BackupFileName:    "out.tar",
+		StorageType:       "s3",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    10 * time.Second,
+		HeartbeatInterval: 20 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-cmdStarted
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	err := agent.RunOnce(ctx, cfg, protocol.NewClient(srv.URL, "k", nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("expected error on context cancellation, got nil")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("RunOnce took %v to shut down, expected < 2s", elapsed)
+	}
+	if got, _ := resultStatus.Load().(string); got != "failed" {
+		t.Fatalf("result status = %q, want failed", got)
 	}
 }

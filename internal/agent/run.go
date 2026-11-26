@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"meeatwork-worspace-agent-golang/internal/config"
@@ -31,7 +32,13 @@ func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, lo
 	}
 	logger.Info("backup job started", "job_id", jobID, "file_name", cfg.BackupFileName)
 
-	runErr := executeAndUpload(ctx, cfg, client, logger, jobID, startTime)
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+
+	stopHB := startHeartbeat(jobCtx, cancelJob, cfg.HeartbeatInterval, client, logger, jobID)
+	runErr := executeAndUpload(jobCtx, cfg, client, logger, jobID, startTime)
+	stopHB()
+
 	if runErr != nil {
 		reportCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -98,6 +105,64 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 
 	logger.Info("backup job completed", "job_id", jobID, "file_name", cfg.BackupFileName, "bytes_uploaded", info.Size())
 	return nil
+}
+
+func startHeartbeat(
+	jobCtx context.Context,
+	cancelJob context.CancelFunc,
+	interval time.Duration,
+	client *protocol.Client,
+	logger *slog.Logger,
+	jobID string,
+) func() {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	hbCtx, stopLoop := context.WithCancel(jobCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		consecutiveFailures := 0
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				reqCtx, reqCancel := context.WithTimeout(hbCtx, interval)
+				err := client.Heartbeat(reqCtx, jobID)
+				reqCancel()
+				if err == nil {
+					consecutiveFailures = 0
+					continue
+				}
+				if hbCtx.Err() != nil {
+					return
+				}
+				var se *protocol.StatusError
+				if errors.As(err, &se) && se.StatusCode == http.StatusConflict {
+					logger.Warn("heartbeat rejected with 409 Conflict; cancelling job", "job_id", jobID)
+					cancelJob()
+					return
+				}
+				consecutiveFailures++
+				logger.Warn("heartbeat failed", "job_id", jobID, "consecutive_failures", consecutiveFailures, "err", err)
+				if consecutiveFailures >= 3 {
+					logger.Error("heartbeat failed 3 consecutive times; cancelling job", "job_id", jobID)
+					cancelJob()
+					return
+				}
+			}
+		}
+	}()
+
+	return func() {
+		stopLoop()
+		wg.Wait()
+	}
 }
 
 type archiveUpload struct {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -316,5 +317,42 @@ func TestAbortMultipartUploadBenign409(t *testing.T) {
 	client := protocol.NewClient(srv.URL, "secret-key", nil)
 	if err := client.AbortMultipartUpload(context.Background(), "job-abort"); err != nil {
 		t.Fatalf("expected 409 abort to be benign, got: %v", err)
+	}
+}
+
+func TestHeartbeat(t *testing.T) {
+	var statusToReturn int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s, want POST", r.Method)
+		}
+		if r.URL.Path != "/api/backup-jobs/job-hb/heartbeat" {
+			t.Fatalf("path = %s, want /api/backup-jobs/job-hb/heartbeat", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer secret-key" {
+			t.Fatalf("Authorization = %q, want Bearer secret-key", got)
+		}
+		w.WriteHeader(statusToReturn)
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+
+	statusToReturn = http.StatusOK
+	if err := client.Heartbeat(context.Background(), "job-hb"); err != nil {
+		t.Fatalf("Heartbeat 200 failed: %v", err)
+	}
+
+	statusToReturn = http.StatusConflict
+	err := client.Heartbeat(context.Background(), "job-hb")
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.StatusCode != http.StatusConflict {
+		t.Fatalf("expected StatusError 409, got %v", err)
+	}
+
+	statusToReturn = http.StatusInternalServerError
+	err = client.Heartbeat(context.Background(), "job-hb")
+	if !errors.As(err, &se) || se.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected StatusError 500, got %v", err)
 	}
 }

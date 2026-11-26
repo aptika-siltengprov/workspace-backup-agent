@@ -22,6 +22,7 @@ type Config struct {
 	StorageType               string
 	TmpDir                    string
 	CommandTimeout            time.Duration
+	HeartbeatInterval         time.Duration
 	S3MultipartThresholdBytes int64
 	S3PartSizeBytes           int64
 	LogFormat                 string
@@ -99,6 +100,15 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 			return Config{}, fmt.Errorf("invalid BACKUP_COMMAND_TIMEOUT %q: must be a positive duration", rawTimeout)
 		}
 		cfg.CommandTimeout = d
+	}
+
+	cfg.HeartbeatInterval = 5 * time.Minute
+	if rawHB := strings.TrimSpace(getenv("HEARTBEAT_INTERVAL")); rawHB != "" {
+		d, err := time.ParseDuration(rawHB)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("invalid HEARTBEAT_INTERVAL %q: must be a positive duration", rawHB)
+		}
+		cfg.HeartbeatInterval = d
 	}
 
 	if rawThresh := strings.TrimSpace(getenv("S3_MULTIPART_THRESHOLD_MB")); rawThresh != "" {
