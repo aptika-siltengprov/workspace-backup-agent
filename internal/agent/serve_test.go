@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,5 +206,111 @@ func TestServeGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve did not exit after context cancellation")
+	}
+}
+
+func TestScheduledTick_OfflineAndRemoteActiveSkip(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("offline manager skips tick", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		client := protocol.NewClient("http://127.0.0.1:1", "key", nil)
+		cfg := config.Config{
+			BackupCommand:    "touch " + marker,
+			BackupFileName:   "test.tar.gz",
+			TmpDir:           t.TempDir(),
+			CommandTimeout:   5 * time.Second,
+			PreflightTimeout: 200 * time.Millisecond,
+			AgentMode:        "self",
+		}
+		srv := agent.NewServer(cfg, client, logger)
+		srv.RunScheduledTick(context.Background())
+
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("expected command not to run when manager is offline")
+		}
+	})
+
+	t.Run("remote active job skips tick", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		var startCalled atomic.Bool
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/backup-jobs/active" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.URL.Path == "/api/backup-jobs/start" {
+				startCalled.Store(true)
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer api.Close()
+
+		client := protocol.NewClient(api.URL, "key", nil)
+		cfg := config.Config{
+			BackupCommand:    "touch " + marker,
+			BackupFileName:   "test.tar.gz",
+			TmpDir:           t.TempDir(),
+			CommandTimeout:   5 * time.Second,
+			PreflightTimeout: time.Second,
+			AgentMode:        "self",
+		}
+		srv := agent.NewServer(cfg, client, logger)
+		srv.RunScheduledTick(context.Background())
+
+		if startCalled.Load() {
+			t.Fatal("expected /start not to be called when remote job is active")
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("expected command not to run when remote job is active")
+		}
+	})
+}
+
+func TestScheduledTick_Success(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var preflightCalled, startCalled, resultCalled atomic.Bool
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/active":
+			preflightCalled.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/backup-jobs/start":
+			startCalled.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"job_id":"job-self-1"}`))
+		case "/api/backup-jobs/job-self-1/upload-url":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"mode":"local"}`))
+		case "/api/backup-jobs/job-self-1/upload":
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-self-1/result":
+			resultCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	client := protocol.NewClient(api.URL, "key", nil)
+	cfg := config.Config{
+		BackupCommand:     "echo hello > \"$BACKUP_OUTPUT_PATH\"",
+		BackupFileName:    "test.tar.gz",
+		ContentType:       "application/gzip",
+		StorageType:       "local",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    5 * time.Second,
+		HeartbeatInterval: time.Minute,
+		PreflightTimeout:  time.Second,
+		AgentMode:         "both",
+		TriggerToken:      "secret",
+	}
+	srv := agent.NewServer(cfg, client, logger)
+	srv.RunScheduledTick(context.Background())
+
+	if !preflightCalled.Load() || !startCalled.Load() || !resultCalled.Load() {
+		t.Fatalf("expected preflight=%v start=%v result=%v", preflightCalled.Load(), startCalled.Load(), resultCalled.Load())
 	}
 }

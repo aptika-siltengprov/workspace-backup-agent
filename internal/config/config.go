@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"meeatwork-worspace-agent-golang/internal/cron"
 )
 
 // Config holds validated runtime configuration for the Backup Agent.
@@ -29,6 +31,8 @@ type Config struct {
 	LogLevel                  string
 	AgentMode                 string
 	ListenAddr                string
+	BackupCron                string
+	PreflightTimeout          time.Duration
 }
 
 // Load parses and validates environment variables for the given subcommand ("run").
@@ -87,6 +91,25 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 
 		if (cfg.AgentMode == "trigger" || cfg.AgentMode == "both") && cfg.TriggerToken == "" {
 			return Config{}, errors.New("TRIGGER_TOKEN is required when AGENT_MODE is trigger or both")
+		}
+
+		cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_CRON"))
+		if cfg.AgentMode == "self" || cfg.AgentMode == "both" {
+			if cfg.BackupCron == "" {
+				return Config{}, errors.New("BACKUP_CRON is required when AGENT_MODE is self or both")
+			}
+			if _, err := cron.Parse(cfg.BackupCron); err != nil {
+				return Config{}, fmt.Errorf("invalid BACKUP_CRON %q: %w", cfg.BackupCron, err)
+			}
+		}
+
+		cfg.PreflightTimeout = 5 * time.Second
+		if raw := strings.TrimSpace(getenv("PREFLIGHT_TIMEOUT")); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return Config{}, fmt.Errorf("invalid PREFLIGHT_TIMEOUT %q", raw)
+			}
+			cfg.PreflightTimeout = d
 		}
 	}
 

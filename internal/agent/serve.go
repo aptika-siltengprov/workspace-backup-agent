@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"meeatwork-worspace-agent-golang/internal/config"
+	"meeatwork-worspace-agent-golang/internal/cron"
 	"meeatwork-worspace-agent-golang/internal/protocol"
 )
 
@@ -114,6 +115,35 @@ func (s *Server) runTriggered(req triggerRequest) {
 	}
 }
 
+// RunScheduledTick executes one scheduled backup tick: checks local single-flight,
+// runs the Pre-flight Check (applying the `skip` Offline Policy), and if clear,
+// runs a self-initiated backup job.
+func (s *Server) RunScheduledTick(ctx context.Context) {
+	if !s.running.CompareAndSwap(false, true) {
+		s.logger.Info("skipping scheduled backup: job already running locally")
+		return
+	}
+	defer s.running.Store(false)
+
+	pfCtx, cancel := context.WithTimeout(ctx, s.cfg.PreflightTimeout)
+	defer cancel()
+
+	active, err := s.client.CheckActiveBackup(pfCtx)
+	if err != nil {
+		s.logger.Warn("skipping scheduled backup: pre-flight check failed", "err", err)
+		return
+	}
+	if active {
+		s.logger.Info("skipping scheduled backup: active backup job exists on manager")
+		return
+	}
+
+	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.BackupFileName)
+	if err := RunOnce(s.baseCtx, s.cfg, s.client, s.logger); err != nil {
+		s.logger.Error("scheduled backup job failed", "err", err)
+	}
+}
+
 // Serve runs the HTTP trigger server until ctx is cancelled, then drains the server
 // and waits for any active triggered job to finish best-effort cleanup.
 func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
@@ -133,6 +163,29 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 	logger.Info("listening for triggers", "addr", ln.Addr().String(), "mode", cfg.AgentMode)
+
+	if cfg.AgentMode == "self" || cfg.AgentMode == "both" {
+		sched, err := cron.Parse(cfg.BackupCron)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("parse BACKUP_CRON: %w", err)
+		}
+		srv.wg.Add(1)
+		go func() {
+			defer srv.wg.Done()
+			for {
+				next := sched.Next(time.Now().UTC())
+				timer := time.NewTimer(time.Until(next))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					srv.RunScheduledTick(jobCtx)
+				}
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

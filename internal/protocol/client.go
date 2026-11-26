@@ -265,6 +265,34 @@ func (c *Client) Heartbeat(ctx context.Context, jobID string) error {
 	}
 }
 
+// CheckActiveBackup performs a Pre-flight Check (GET /api/backup-jobs/active)
+// to determine whether an active Backup Job already exists for the Project.
+func (c *Client) CheckActiveBackup(ctx context.Context) (bool, error) {
+	endpoint := c.BaseURL + "/api/backup-jobs/active"
+	req, err := c.newAuthJSONRequest(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false, fmt.Errorf("build preflight request: %w", err)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("preflight request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return false, nil
+	case http.StatusOK:
+		return true, nil
+	default:
+		return false, &StatusError{
+			Operation:  "preflight",
+			StatusCode: resp.StatusCode,
+			Body:       logging.Redact(readErrorBody(resp.Body)),
+		}
+	}
+}
+
 func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any, extraOK ...int) error {
 	idemKey, err := newUUIDv4()
 	if err != nil {

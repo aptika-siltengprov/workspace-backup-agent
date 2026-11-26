@@ -356,3 +356,37 @@ func TestHeartbeat(t *testing.T) {
 		t.Fatalf("expected StatusError 500, got %v", err)
 	}
 }
+
+func TestCheckActiveBackup(t *testing.T) {
+	var statusToReturn int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/backup-jobs/active" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer secret-key" {
+			t.Fatalf("missing Authorization header")
+		}
+		w.WriteHeader(statusToReturn)
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+
+	statusToReturn = http.StatusNoContent
+	active, err := client.CheckActiveBackup(context.Background())
+	if err != nil || active {
+		t.Fatalf("204 No Content: got active=%v err=%v, want false, nil", active, err)
+	}
+
+	statusToReturn = http.StatusOK
+	active, err = client.CheckActiveBackup(context.Background())
+	if err != nil || !active {
+		t.Fatalf("200 OK: got active=%v err=%v, want true, nil", active, err)
+	}
+
+	statusToReturn = http.StatusInternalServerError
+	_, err = client.CheckActiveBackup(context.Background())
+	if err == nil {
+		t.Fatal("500 Internal Server Error: expected error, got nil")
+	}
+}

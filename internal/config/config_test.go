@@ -287,4 +287,33 @@ func TestLoadServeTriggerMode(t *testing.T) {
 			t.Fatal("expected error for invalid AGENT_MODE, got nil")
 		}
 	})
+
+	t.Run("self mode requires valid BACKUP_CRON and defaults PREFLIGHT_TIMEOUT", func(t *testing.T) {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+			"BACKUP_KEY":         "secret-key-123",
+			"BACKUP_COMMAND":     "echo ok",
+			"AGENT_MODE":         "self",
+		}
+		if _, err := config.Load("serve", func(k string) string { return env[k] }, now); err == nil {
+			t.Fatal("expected error for missing BACKUP_CRON in self mode, got nil")
+		}
+
+		env["BACKUP_CRON"] = "not a cron"
+		if _, err := config.Load("serve", func(k string) string { return env[k] }, now); err == nil {
+			t.Fatal("expected error for invalid BACKUP_CRON, got nil")
+		}
+
+		env["BACKUP_CRON"] = "@daily"
+		cfg, err := config.Load("serve", func(k string) string { return env[k] }, now)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.BackupCron != "@daily" {
+			t.Fatalf("BackupCron = %q, want @daily", cfg.BackupCron)
+		}
+		if cfg.PreflightTimeout != 5*time.Second {
+			t.Fatalf("PreflightTimeout = %v, want 5s", cfg.PreflightTimeout)
+		}
+	})
 }
