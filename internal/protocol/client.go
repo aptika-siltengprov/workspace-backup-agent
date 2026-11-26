@@ -82,12 +82,10 @@ func (c *Client) StartBackupJob(ctx context.Context, storageTargetID string) (st
 
 	var jobID string
 	err = c.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/backup-jobs/start", bytes.NewReader(bodyBytes))
+		req, err := c.newAuthJSONRequest(ctx, http.MethodPost, c.BaseURL+"/api/backup-jobs/start", bodyBytes)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.BackupKey)
-		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 		return req, nil
 	}, func(resp *http.Response) (bool, error) {
@@ -119,12 +117,10 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 		return UploadGrant{}, fmt.Errorf("marshal upload-url request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/upload-url", c.BaseURL, jobID), bytes.NewReader(bodyBytes))
+	req, err := c.newAuthJSONRequest(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/upload-url", c.BaseURL, jobID), bodyBytes)
 	if err != nil {
 		return UploadGrant{}, fmt.Errorf("build upload-url request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.BackupKey)
-	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -165,7 +161,7 @@ func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Read
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
 	}
 	return nil
 }
@@ -178,13 +174,7 @@ func (c *Client) ReportResult(ctx context.Context, jobID string, result ResultRe
 	}
 
 	return c.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/result", c.BaseURL, jobID), bytes.NewReader(bodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+c.BackupKey)
-		req.Header.Set("Content-Type", "application/json")
-		return req, nil
+		return c.newAuthJSONRequest(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/result", c.BaseURL, jobID), bodyBytes)
 	}, func(resp *http.Response) (bool, error) {
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
 			return true, nil
@@ -196,11 +186,21 @@ func (c *Client) ReportResult(ctx context.Context, jobID string, result ResultRe
 			Status string `json:"status"`
 			Error  string `json:"error"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&out); err == nil && out.Status == "failed" {
+		if err := json.NewDecoder(resp.Body).Decode(&out); err == nil && out.Status == "failed" && result.Status != "failed" {
 			return false, fmt.Errorf("manager reported verification failure: %s", out.Error)
 		}
 		return false, nil
 	})
+}
+
+func (c *Client) newAuthJSONRequest(ctx context.Context, method, urlStr string, body []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.BackupKey)
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
 }
 
 func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error), handleResp func(*http.Response) (retry bool, err error)) error {

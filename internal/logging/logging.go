@@ -4,8 +4,11 @@ import (
 	"io"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var httpURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
 // New creates a structured slog.Logger with secret redaction.
 func New(format, level string, w io.Writer, secrets ...string) *slog.Logger {
@@ -53,20 +56,33 @@ func New(format, level string, w io.Writer, secrets ...string) *slog.Logger {
 	return slog.New(handler)
 }
 
-// Redact replaces any occurrence of secrets or presigned URL query parameters with [REDACTED].
+// Redact replaces any occurrence of secrets or Upload Grant URL query parameters with [REDACTED].
 func Redact(s string, secrets ...string) string {
 	for _, sec := range secrets {
 		if sec != "" {
 			s = strings.ReplaceAll(s, sec, "[REDACTED]")
 		}
 	}
-	// Also redact presigned S3 query strings if a URL slipped into an error message.
-	if idx := strings.Index(s, "X-Amz-Signature="); idx != -1 {
-		if u, err := url.Parse(s); err == nil && u.RawQuery != "" {
+	s = httpURLRe.ReplaceAllStringFunc(s, func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil || u.RawQuery == "" {
+			return raw
+		}
+		if isPresignedQuery(u.RawQuery) {
 			u.RawQuery = "REDACTED"
 			return u.String()
 		}
+		return raw
+	})
+	if idx := strings.Index(s, "X-Amz-Signature="); idx != -1 {
 		return s[:idx] + "X-Amz-Signature=[REDACTED]"
 	}
 	return s
+}
+
+func isPresignedQuery(q string) bool {
+	lower := strings.ToLower(q)
+	return strings.Contains(lower, "x-amz-") ||
+		strings.Contains(lower, "signature=") ||
+		strings.Contains(lower, "awsaccesskeyid=")
 }

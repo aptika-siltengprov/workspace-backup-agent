@@ -59,8 +59,11 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 		return Config{}, errors.New("BACKUP_COMMAND is required")
 	}
 
-	if cfg.BackupFileName == "" {
+	rawFileName := getenv("BACKUP_FILE_NAME")
+	if rawFileName == "" {
 		cfg.BackupFileName = "backup-{{timestamp}}.tar.gz"
+	} else {
+		cfg.BackupFileName = strings.TrimSpace(rawFileName)
 	}
 	cfg.BackupFileName = strings.ReplaceAll(cfg.BackupFileName, "{{timestamp}}", now.UTC().Format("20060102T150405Z"))
 	if err := validateBasename(cfg.BackupFileName); err != nil {

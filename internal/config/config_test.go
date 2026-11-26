@@ -74,6 +74,7 @@ func TestLoadMissingRequired(t *testing.T) {
 
 func TestLoadInvalidBackupFileName(t *testing.T) {
 	invalidNames := []string{
+		"   ",
 		"foo/bar.tar.gz",
 		"foo\\bar.tar.gz",
 		"..",

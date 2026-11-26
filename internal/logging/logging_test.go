@@ -12,11 +12,11 @@ import (
 func TestLoggerRedactsSecretsAndFormatsJSON(t *testing.T) {
 	var buf bytes.Buffer
 	secretKey := "super-secret-backup-key"
-	presignedURL := "https://s3.example.com/bucket/key?X-Amz-Signature=deadbeef"
+	uploadGrantURL := "https://s3.example.com/bucket/key?X-Amz-Credential=cred123&X-Amz-Signature=deadbeef"
 
-	logger := logging.New("json", "info", &buf, secretKey, presignedURL)
+	logger := logging.New("json", "info", &buf, secretKey)
 	logger.Debug("should be filtered out")
-	logger.Info("uploading archive", "job_id", "job-123", "url", presignedURL, "err", "auth failed with "+secretKey)
+	logger.Info("uploading archive", "job_id", "job-123", "url", uploadGrantURL, "err", "Put \""+uploadGrantURL+"\": dial tcp timeout "+secretKey)
 
 	out := buf.String()
 	if strings.Contains(out, "should be filtered out") {
@@ -25,8 +25,11 @@ func TestLoggerRedactsSecretsAndFormatsJSON(t *testing.T) {
 	if strings.Contains(out, secretKey) {
 		t.Fatalf("expected secretKey to be redacted, got %s", out)
 	}
-	if strings.Contains(out, presignedURL) || strings.Contains(out, "deadbeef") {
-		t.Fatalf("expected presignedURL to be redacted, got %s", out)
+	if strings.Contains(out, "cred123") || strings.Contains(out, "deadbeef") {
+		t.Fatalf("expected uploadGrantURL query params to be redacted, got %s", out)
+	}
+	if !strings.Contains(out, "dial tcp timeout") {
+		t.Fatalf("expected surrounding error message to be preserved, got %s", out)
 	}
 
 	var parsed map[string]any

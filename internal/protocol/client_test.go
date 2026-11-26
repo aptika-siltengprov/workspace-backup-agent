@@ -174,3 +174,21 @@ func TestReportResultRetries503AndDetectsVerificationFailed(t *testing.T) {
 		t.Errorf("attempts = %d, want 2", attempts.Load())
 	}
 }
+
+func TestReportResultAllowsFailedAckWhenReportingFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "failed"})
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	err := client.ReportResult(context.Background(), "job-1", protocol.ResultRequest{
+		Status:          "failed",
+		ErrorMessage:    "backup command failed",
+		DurationSeconds: 0.5,
+	})
+	if err != nil {
+		t.Fatalf("expected nil when reporting failed status and receiving status=failed ack, got %v", err)
+	}
+}

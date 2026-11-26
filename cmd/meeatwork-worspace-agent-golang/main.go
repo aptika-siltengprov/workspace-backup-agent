@@ -33,7 +33,7 @@ func main() {
 	defer stop()
 
 	if err := agent.RunOnce(ctx, cfg, client, logger); err != nil {
-		logger.Error("backup run failed", "err", err)
+		logger.Error("backup job failed", "err", err)
 		os.Exit(1)
 	}
 }
