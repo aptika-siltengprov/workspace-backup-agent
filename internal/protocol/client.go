@@ -133,7 +133,7 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 		return UploadGrant{}, &StatusError{
 			Operation:  "upload-url",
 			StatusCode: resp.StatusCode,
-			Body:       readErrorBody(resp.Body),
+			Body:       logging.Redact(readErrorBody(resp.Body)),
 		}
 	}
 
