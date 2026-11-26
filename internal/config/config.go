@@ -1,0 +1,113 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// Config holds validated runtime configuration for the Backup Agent.
+type Config struct {
+	MonitorURL      string
+	BackupKey       string
+	BackupCommand   string
+	BackupFileName  string
+	ContentType     string
+	StorageTargetID string
+	TmpDir          string
+	CommandTimeout  time.Duration
+	LogFormat       string
+	LogLevel        string
+}
+
+// Load parses and validates environment variables for the given subcommand ("run").
+func Load(subcommand string, getenv func(string) string, now time.Time) (Config, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	cfg := Config{
+		MonitorURL:      strings.TrimRight(strings.TrimSpace(getenv("BACKUP_MONITOR_URL")), "/"),
+		BackupKey:       strings.TrimSpace(getenv("BACKUP_KEY")),
+		BackupCommand:   strings.TrimSpace(getenv("BACKUP_COMMAND")),
+		BackupFileName:  strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
+		ContentType:     strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),
+		StorageTargetID: strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")),
+		TmpDir:          strings.TrimSpace(getenv("BACKUP_TMP_DIR")),
+		LogFormat:       strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
+		LogLevel:        strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))),
+		CommandTimeout:  30 * time.Minute,
+	}
+
+	if cfg.MonitorURL == "" {
+		return Config{}, errors.New("BACKUP_MONITOR_URL is required")
+	}
+	u, err := url.Parse(cfg.MonitorURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Config{}, fmt.Errorf("BACKUP_MONITOR_URL must be a valid http or https URL: %q", cfg.MonitorURL)
+	}
+
+	if cfg.BackupKey == "" {
+		return Config{}, errors.New("BACKUP_KEY is required")
+	}
+	if subcommand == "run" && cfg.BackupCommand == "" {
+		return Config{}, errors.New("BACKUP_COMMAND is required")
+	}
+
+	if cfg.BackupFileName == "" {
+		cfg.BackupFileName = "backup-{{timestamp}}.tar.gz"
+	}
+	cfg.BackupFileName = strings.ReplaceAll(cfg.BackupFileName, "{{timestamp}}", now.UTC().Format("20060102T150405Z"))
+	if err := validateBasename(cfg.BackupFileName); err != nil {
+		return Config{}, fmt.Errorf("invalid BACKUP_FILE_NAME: %w", err)
+	}
+
+	if cfg.ContentType == "" {
+		cfg.ContentType = "application/gzip"
+	}
+	if cfg.TmpDir == "" {
+		cfg.TmpDir = os.TempDir()
+	}
+
+	if rawTimeout := strings.TrimSpace(getenv("BACKUP_COMMAND_TIMEOUT")); rawTimeout != "" {
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("invalid BACKUP_COMMAND_TIMEOUT %q: must be a positive duration", rawTimeout)
+		}
+		cfg.CommandTimeout = d
+	}
+
+	if cfg.LogFormat == "" {
+		cfg.LogFormat = "text"
+	}
+	if cfg.LogFormat != "text" && cfg.LogFormat != "json" {
+		return Config{}, fmt.Errorf("invalid LOG_FORMAT %q: must be text or json", cfg.LogFormat)
+	}
+
+	if cfg.LogLevel == "" {
+		cfg.LogLevel = "info"
+	}
+	switch cfg.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return Config{}, fmt.Errorf("invalid LOG_LEVEL %q: must be debug, info, warn, or error", cfg.LogLevel)
+	}
+
+	return cfg, nil
+}
+
+func validateBasename(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return errors.New("basename cannot be empty, '.', or '..'")
+	}
+	if strings.ContainsRune(name, '\x00') {
+		return errors.New("basename cannot contain null bytes")
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return errors.New("basename cannot contain path separators")
+	}
+	return nil
+}

@@ -1,0 +1,176 @@
+package protocol_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"meeatwork-worspace-agent-golang/internal/protocol"
+)
+
+func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
+	var attempts atomic.Int32
+	var seenIdempotencyKey string
+	var seenAuth string
+	var seenStorageTargetID string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/backup-jobs/start" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		seenAuth = r.Header.Get("Authorization")
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" {
+			t.Fatal("expected Idempotency-Key header")
+		}
+		if seenIdempotencyKey == "" {
+			seenIdempotencyKey = key
+		} else if seenIdempotencyKey != key {
+			t.Fatalf("Idempotency-Key changed across retries: %q vs %q", seenIdempotencyKey, key)
+		}
+
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if v, ok := body["storage_target_id"].(string); ok {
+			seenStorageTargetID = v
+		}
+
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"job_id": "job-abc-123",
+		})
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	client.BaseBackoff = 5 * time.Millisecond
+
+	jobID, err := client.StartBackupJob(context.Background(), "target-1")
+	if err != nil {
+		t.Fatalf("StartBackupJob failed: %v", err)
+	}
+	if jobID != "job-abc-123" {
+		t.Errorf("jobID = %q, want job-abc-123", jobID)
+	}
+	if seenAuth != "Bearer secret-key" {
+		t.Errorf("Authorization = %q, want Bearer secret-key", seenAuth)
+	}
+	if seenStorageTargetID != "target-1" {
+		t.Errorf("storage_target_id = %q, want target-1", seenStorageTargetID)
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestRequestUploadURLAndUploadToS3(t *testing.T) {
+	s3Payload := []byte("fake-tar-gz-content")
+	var s3GotAuth string
+	var s3GotRequiredHeader string
+	var s3GotBody []byte
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Fatalf("S3 expected PUT, got %s", r.Method)
+		}
+		s3GotAuth = r.Header.Get("Authorization")
+		s3GotRequiredHeader = r.Header.Get("x-amz-checksum-sha256")
+		s3GotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/backup-jobs/job-1/upload-url" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var req protocol.UploadURLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if req.FileName != "backup.tar.gz" || req.ContentLength != int64(len(s3Payload)) {
+			t.Fatalf("unexpected upload-url request: %+v", req)
+		}
+		_ = json.NewEncoder(w).Encode(protocol.UploadGrant{
+			UploadURL: s3Srv.URL + "/presigned",
+			RequiredHeaders: map[string]string{
+				"x-amz-checksum-sha256": "abc123",
+			},
+		})
+	}))
+	defer mgrSrv.Close()
+
+	client := protocol.NewClient(mgrSrv.URL, "secret-key", nil)
+	grant, err := client.RequestUploadURL(context.Background(), "job-1", protocol.UploadURLRequest{
+		FileName:      "backup.tar.gz",
+		ContentType:   "application/gzip",
+		ContentLength: int64(len(s3Payload)),
+		SHA256:        "deadbeef",
+	})
+	if err != nil {
+		t.Fatalf("RequestUploadURL failed: %v", err)
+	}
+
+	if err := client.UploadToS3(context.Background(), grant, bytes.NewReader(s3Payload), int64(len(s3Payload))); err != nil {
+		t.Fatalf("UploadToS3 failed: %v", err)
+	}
+	if s3GotAuth != "" {
+		t.Errorf("expected no Authorization header sent to S3, got %q", s3GotAuth)
+	}
+	if s3GotRequiredHeader != "abc123" {
+		t.Errorf("x-amz-checksum-sha256 = %q, want abc123", s3GotRequiredHeader)
+	}
+	if !bytes.Equal(s3GotBody, s3Payload) {
+		t.Errorf("S3 body mismatch: got %q, want %q", s3GotBody, s3Payload)
+	}
+}
+
+func TestReportResultRetries503AndDetectsVerificationFailed(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/backup-jobs/job-1/result" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "failed",
+			"error":  "verification_failed",
+		})
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	client.BaseBackoff = 5 * time.Millisecond
+
+	err := client.ReportResult(context.Background(), "job-1", protocol.ResultRequest{
+		Status:          "success",
+		BytesUploaded:   100,
+		SHA256:          "deadbeef",
+		FileName:        "backup.tar.gz",
+		DurationSeconds: 1.5,
+	})
+	if err == nil {
+		t.Fatal("expected error when /result returns status=failed, got nil")
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("attempts = %d, want 2", attempts.Load())
+	}
+}

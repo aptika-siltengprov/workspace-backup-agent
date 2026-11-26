@@ -1,0 +1,296 @@
+package protocol
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Client communicates with the MeeAtWork Manager HTTP API and S3 presigned URLs.
+type Client struct {
+	BaseURL     string
+	BackupKey   string
+	HTTPClient  *http.Client
+	BaseBackoff time.Duration
+	MaxRetries  int
+}
+
+// NewClient constructs a protocol Client.
+func NewClient(baseURL, backupKey string, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &Client{
+		BaseURL:     strings.TrimRight(baseURL, "/"),
+		BackupKey:   backupKey,
+		HTTPClient:  httpClient,
+		BaseBackoff: 500 * time.Millisecond,
+		MaxRetries:  5,
+	}
+}
+
+// UploadURLRequest is the payload for POST /api/backup-jobs/:id/upload-url.
+type UploadURLRequest struct {
+	FileName      string `json:"file_name"`
+	ContentType   string `json:"content_type"`
+	ContentLength int64  `json:"content_length"`
+	SHA256        string `json:"sha256"`
+}
+
+// UploadGrant is the response from POST /api/backup-jobs/:id/upload-url.
+type UploadGrant struct {
+	UploadURL       string            `json:"upload_url"`
+	RequiredHeaders map[string]string `json:"required_headers"`
+}
+
+// ResultRequest is the payload for POST /api/backup-jobs/:id/result.
+type ResultRequest struct {
+	Status          string  `json:"status"`
+	BytesUploaded   int64   `json:"bytes_uploaded,omitempty"`
+	SHA256          string  `json:"sha256,omitempty"`
+	FileName        string  `json:"file_name,omitempty"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	ErrorMessage    string  `json:"error_message,omitempty"`
+}
+
+// StartBackupJob calls POST /api/backup-jobs/start with an Idempotency-Key, retrying on 429 or transient errors.
+func (c *Client) StartBackupJob(ctx context.Context, storageTargetID string) (string, error) {
+	idempotencyKey, err := newUUIDv4()
+	if err != nil {
+		return "", fmt.Errorf("generate idempotency key: %w", err)
+	}
+
+	payload := map[string]string{}
+	if storageTargetID != "" {
+		payload["storage_target_id"] = storageTargetID
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal start payload: %w", err)
+	}
+
+	var jobID string
+	err = c.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/backup-jobs/start", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.BackupKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+		return req, nil
+	}, func(resp *http.Response) (bool, error) {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return true, nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			return false, fmt.Errorf("start backup job failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		}
+		var out struct {
+			JobID string `json:"job_id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return false, fmt.Errorf("decode start response: %w", err)
+		}
+		if out.JobID == "" {
+			return false, errors.New("start response missing job_id")
+		}
+		jobID = out.JobID
+		return false, nil
+	})
+	return jobID, err
+}
+
+// RequestUploadURL calls POST /api/backup-jobs/:id/upload-url.
+func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody UploadURLRequest) (UploadGrant, error) {
+	bodyBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return UploadGrant{}, fmt.Errorf("marshal upload-url request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/upload-url", c.BaseURL, jobID), bytes.NewReader(bodyBytes))
+	if err != nil {
+		return UploadGrant{}, fmt.Errorf("build upload-url request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.BackupKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return UploadGrant{}, fmt.Errorf("request upload-url: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return UploadGrant{}, fmt.Errorf("upload-url failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	var grant UploadGrant
+	if err := json.NewDecoder(resp.Body).Decode(&grant); err != nil {
+		return UploadGrant{}, fmt.Errorf("decode upload-url response: %w", err)
+	}
+	if grant.UploadURL == "" {
+		return UploadGrant{}, errors.New("upload-url response missing upload_url")
+	}
+	return grant, nil
+}
+
+// UploadToS3 performs a single-PUT to the presigned UploadGrant URL with required_headers and no Authorization header.
+func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, grant.UploadURL, body)
+	if err != nil {
+		return fmt.Errorf("build s3 upload request: %w", err)
+	}
+	req.ContentLength = contentLength
+	for k, v := range grant.RequiredHeaders {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("s3 upload request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// ReportResult calls POST /api/backup-jobs/:id/result with retries on 503, 429, and transient network errors.
+func (c *Client) ReportResult(ctx context.Context, jobID string, result ResultRequest) error {
+	bodyBytes, err := json.Marshal(result)
+	if err != nil {
+		return fmt.Errorf("marshal result request: %w", err)
+	}
+
+	return c.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/backup-jobs/%s/result", c.BaseURL, jobID), bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.BackupKey)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	}, func(resp *http.Response) (bool, error) {
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+			return true, nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			return false, fmt.Errorf("report result failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		}
+		var out struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err == nil && out.Status == "failed" {
+			return false, fmt.Errorf("manager reported verification failure: %s", out.Error)
+		}
+		return false, nil
+	})
+}
+
+func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error), handleResp func(*http.Response) (retry bool, err error)) error {
+	maxAttempts := c.MaxRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		req, err := buildReq()
+		if err != nil {
+			return err
+		}
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt == maxAttempts-1 {
+				break
+			}
+			if sleepErr := sleepBackoff(ctx, c.backoffFor(attempt, "")); sleepErr != nil {
+				return sleepErr
+			}
+			continue
+		}
+
+		retry, handleErr := handleResp(resp)
+		retryAfter := resp.Header.Get("Retry-After")
+		resp.Body.Close()
+
+		if !retry {
+			return handleErr
+		}
+
+		lastErr = fmt.Errorf("retryable HTTP status %d", resp.StatusCode)
+		if attempt == maxAttempts-1 {
+			break
+		}
+		if sleepErr := sleepBackoff(ctx, c.backoffFor(attempt, retryAfter)); sleepErr != nil {
+			return sleepErr
+		}
+	}
+	return fmt.Errorf("request failed after %d attempts: %w", maxAttempts, lastErr)
+}
+
+func (c *Client) backoffFor(attempt int, retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs >= 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	base := c.BaseBackoff
+	if base <= 0 {
+		base = 500 * time.Millisecond
+	}
+	return base << attempt
+}
+
+func sleepBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16]),
+	), nil
+}
