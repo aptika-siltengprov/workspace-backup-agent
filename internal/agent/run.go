@@ -32,6 +32,10 @@ func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, lo
 	}
 	logger.Info("backup job started", "job_id", jobID, "file_name", cfg.BackupFileName)
 
+	return runJobWithHeartbeat(ctx, cfg, client, logger, jobID, startTime)
+}
+
+func runJobWithHeartbeat(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID string, startTime time.Time) error {
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
 

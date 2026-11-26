@@ -27,6 +27,8 @@ type Config struct {
 	S3PartSizeBytes           int64
 	LogFormat                 string
 	LogLevel                  string
+	AgentMode                 string
+	ListenAddr                string
 }
 
 // Load parses and validates environment variables for the given subcommand ("run").
@@ -63,8 +65,29 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	if cfg.BackupKey == "" {
 		return Config{}, errors.New("BACKUP_KEY is required")
 	}
-	if subcommand == "run" && cfg.BackupCommand == "" {
+	if (subcommand == "run" || subcommand == "serve") && cfg.BackupCommand == "" {
 		return Config{}, errors.New("BACKUP_COMMAND is required")
+	}
+
+	if subcommand == "serve" {
+		cfg.AgentMode = strings.ToLower(strings.TrimSpace(getenv("AGENT_MODE")))
+		if cfg.AgentMode == "" {
+			cfg.AgentMode = "trigger"
+		}
+		switch cfg.AgentMode {
+		case "trigger", "self", "both":
+		default:
+			return Config{}, fmt.Errorf("invalid AGENT_MODE %q: must be trigger, self, or both", cfg.AgentMode)
+		}
+
+		cfg.ListenAddr = strings.TrimSpace(getenv("LISTEN_ADDR"))
+		if cfg.ListenAddr == "" {
+			cfg.ListenAddr = ":9090"
+		}
+
+		if (cfg.AgentMode == "trigger" || cfg.AgentMode == "both") && cfg.TriggerToken == "" {
+			return Config{}, errors.New("TRIGGER_TOKEN is required when AGENT_MODE is trigger or both")
+		}
 	}
 
 	rawFileName := getenv("BACKUP_FILE_NAME")

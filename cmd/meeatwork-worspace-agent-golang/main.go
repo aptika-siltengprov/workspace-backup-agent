@@ -15,12 +15,16 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: meeatwork-worspace-agent-golang run")
+	subcommand := "serve"
+	if len(os.Args) >= 2 {
+		subcommand = os.Args[1]
+	}
+	if subcommand != "run" && subcommand != "serve" {
+		fmt.Fprintln(os.Stderr, "usage: meeatwork-worspace-agent-golang [serve|run]")
 		os.Exit(2)
 	}
 
-	cfg, err := config.Load("run", os.Getenv, time.Now().UTC())
+	cfg, err := config.Load(subcommand, os.Getenv, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
 		os.Exit(1)
@@ -32,8 +36,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := agent.RunOnce(ctx, cfg, client, logger); err != nil {
-		logger.Error("backup job failed", "err", err)
+	if subcommand == "run" {
+		if err := agent.RunOnce(ctx, cfg, client, logger); err != nil {
+			logger.Error("backup job failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := agent.Serve(ctx, cfg, client, logger); err != nil {
+		logger.Error("serve failed", "err", err)
 		os.Exit(1)
 	}
 }

@@ -237,3 +237,54 @@ func TestLoadHeartbeatInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadServeTriggerMode(t *testing.T) {
+	now := time.Date(2026, 11, 26, 7, 30, 5, 0, time.UTC)
+
+	t.Run("defaults", func(t *testing.T) {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+			"BACKUP_KEY":         "secret-key-123",
+			"BACKUP_COMMAND":     "echo ok",
+			"TRIGGER_TOKEN":      "trig-secret",
+		}
+		cfg, err := config.Load("serve", func(k string) string { return env[k] }, now)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.AgentMode != "trigger" {
+			t.Errorf("AgentMode = %q, want %q", cfg.AgentMode, "trigger")
+		}
+		if cfg.ListenAddr != ":9090" {
+			t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, ":9090")
+		}
+		if cfg.TriggerToken != "trig-secret" {
+			t.Errorf("TriggerToken = %q, want %q", cfg.TriggerToken, "trig-secret")
+		}
+	})
+
+	t.Run("missing TRIGGER_TOKEN in trigger mode", func(t *testing.T) {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+			"BACKUP_KEY":         "secret-key-123",
+			"BACKUP_COMMAND":     "echo ok",
+			"AGENT_MODE":         "trigger",
+		}
+		if _, err := config.Load("serve", func(k string) string { return env[k] }, now); err == nil {
+			t.Fatal("expected error for missing TRIGGER_TOKEN, got nil")
+		}
+	})
+
+	t.Run("invalid AGENT_MODE", func(t *testing.T) {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+			"BACKUP_KEY":         "secret-key-123",
+			"BACKUP_COMMAND":     "echo ok",
+			"AGENT_MODE":         "invalid",
+			"TRIGGER_TOKEN":      "trig-secret",
+		}
+		if _, err := config.Load("serve", func(k string) string { return env[k] }, now); err == nil {
+			t.Fatal("expected error for invalid AGENT_MODE, got nil")
+		}
+	})
+}
