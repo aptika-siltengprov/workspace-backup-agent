@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -350,5 +351,205 @@ func TestRunOnceLocalDigestMismatchReportsFailed(t *testing.T) {
 	}
 	if !strings.Contains(gotResult.ErrorMessage, "digest mismatch") {
 		t.Errorf("error_message = %q, expected it to contain 'digest mismatch'", gotResult.ErrorMessage)
+	}
+}
+
+func TestRunOnceS3MultipartSuccessAndRetry(t *testing.T) {
+	var s3URL string
+	partAttempts := make(map[string]int)
+	partBodies := make(map[string]string)
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		part := r.URL.Query().Get("part")
+		partAttempts[part]++
+		body, _ := io.ReadAll(r.Body)
+		if part == "2" && partAttempts[part] == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		partBodies[part] = string(body)
+		w.Header().Set("ETag", `"etag-`+part+`"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	s3URL = s3Srv.URL
+
+	var completedParts []protocol.CompletedPart
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_, _ = w.Write([]byte(`{"job_id":"job-mp-1"}`))
+		case "/api/backup-jobs/job-mp-1/multipart-uploads":
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp-1/multipart-uploads/parts":
+			var req struct {
+				PartNumber int `json:"part_number"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_, _ = fmt.Fprintf(w, `{"upload_url":"%s?part=%d","required_headers":{}}`, s3URL, req.PartNumber)
+		case "/api/backup-jobs/job-mp-1/multipart-uploads/complete":
+			var req struct {
+				Parts []protocol.CompletedPart `json:"parts"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			completedParts = req.Parts
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp-1/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected manager path: %s", r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:                mgrSrv.URL,
+		BackupKey:                 "key",
+		BackupCommand:             `printf "0123456789" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName:            "mp.tar.gz",
+		ContentType:               "application/gzip",
+		StorageType:               "s3",
+		TmpDir:                    t.TempDir(),
+		CommandTimeout:            10 * time.Second,
+		S3MultipartThresholdBytes: 5,
+		S3PartSizeBytes:           4,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if len(completedParts) != 3 {
+		t.Fatalf("completedParts len = %d, want 3", len(completedParts))
+	}
+	if partBodies["1"] != "0123" || partBodies["2"] != "4567" || partBodies["3"] != "89" {
+		t.Fatalf("unexpected part bodies: %#v", partBodies)
+	}
+	if partAttempts["2"] != 2 {
+		t.Fatalf("part 2 attempts = %d, want 2", partAttempts["2"])
+	}
+	if gotResult.Status != "success" || gotResult.BytesUploaded != 10 {
+		t.Fatalf("unexpected result: %+v", gotResult)
+	}
+}
+
+func TestRunOnceS3MultipartAbortOnFailure(t *testing.T) {
+	var s3URL string
+	var aborted bool
+	var gotResult protocol.ResultRequest
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("part") == "2" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("ETag", `"etag-1"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	s3URL = s3Srv.URL
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_, _ = w.Write([]byte(`{"job_id":"job-mp-fail"}`))
+		case "/api/backup-jobs/job-mp-fail/multipart-uploads":
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp-fail/multipart-uploads/parts":
+			var req struct {
+				PartNumber int `json:"part_number"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_, _ = fmt.Fprintf(w, `{"upload_url":"%s?part=%d","required_headers":{}}`, s3URL, req.PartNumber)
+		case "/api/backup-jobs/job-mp-fail/multipart-uploads/abort":
+			aborted = true
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp-fail/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected manager path: %s", r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:                mgrSrv.URL,
+		BackupKey:                 "key",
+		BackupCommand:             `printf "0123456789" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName:            "mp-fail.tar.gz",
+		ContentType:               "application/gzip",
+		StorageType:               "s3",
+		TmpDir:                    t.TempDir(),
+		CommandTimeout:            10 * time.Second,
+		S3MultipartThresholdBytes: 5,
+		S3PartSizeBytes:           4,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err == nil {
+		t.Fatal("expected RunOnce to fail")
+	}
+	if !aborted {
+		t.Fatal("expected AbortMultipartUpload to be called")
+	}
+	if gotResult.Status != "failed" {
+		t.Fatalf("result status = %q, want failed", gotResult.Status)
+	}
+}
+
+func TestRunOnceS3MultipartAutoFallbackToLocal(t *testing.T) {
+	var localUploaded bool
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_, _ = w.Write([]byte(`{"job_id":"job-mp-auto"}`))
+		case "/api/backup-jobs/job-mp-auto/multipart-uploads":
+			w.WriteHeader(http.StatusBadRequest)
+		case "/api/backup-jobs/job-mp-auto/upload":
+			localUploaded = true
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp-auto/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected manager path: %s", r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:                mgrSrv.URL,
+		BackupKey:                 "key",
+		BackupCommand:             `printf "0123456789" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName:            "mp-auto.tar.gz",
+		ContentType:               "application/gzip",
+		StorageType:               "auto",
+		TmpDir:                    t.TempDir(),
+		CommandTimeout:            10 * time.Second,
+		S3MultipartThresholdBytes: 5,
+		S3PartSizeBytes:           4,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if !localUploaded {
+		t.Fatal("expected fallback to local upload")
+	}
+	if gotResult.Status != "success" {
+		t.Fatalf("result status = %q, want success", gotResult.Status)
 	}
 }

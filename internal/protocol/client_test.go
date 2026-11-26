@@ -230,3 +230,91 @@ func TestUploadLocal(t *testing.T) {
 		t.Fatalf("UploadLocal failed: %v", err)
 	}
 }
+
+func TestMultipartProtocolLifecycle(t *testing.T) {
+	var completeCalls int
+	var s3SrvURL string
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Fatalf("expected PUT, got %s", r.Method)
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Fatalf("unexpected Authorization header on S3 part PUT")
+		}
+		w.Header().Set("ETag", `"etag-part-1"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	s3SrvURL = s3Srv.URL
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-key" {
+			t.Fatalf("missing or wrong Authorization header: %q", r.Header.Get("Authorization"))
+		}
+		switch r.URL.Path {
+		case "/api/backup-jobs/job-mp/multipart-uploads":
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-mp/multipart-uploads/parts":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"upload_url":"` + s3SrvURL + `/part1","required_headers":{"x-amz-test":"1"}}`))
+		case "/api/backup-jobs/job-mp/multipart-uploads/complete":
+			completeCalls++
+			if completeCalls == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	client := protocol.NewClient(mgrSrv.URL, "secret-key", nil)
+	ctx := context.Background()
+
+	if err := client.InitiateMultipartUpload(ctx, "job-mp", protocol.UploadURLRequest{
+		FileName:      "backup.tar.gz",
+		ContentType:   "application/gzip",
+		ContentLength: 1024,
+		SHA256:        "abc",
+	}); err != nil {
+		t.Fatalf("InitiateMultipartUpload failed: %v", err)
+	}
+
+	grant, err := client.RequestPartUploadURL(ctx, "job-mp", 1)
+	if err != nil {
+		t.Fatalf("RequestPartUploadURL failed: %v", err)
+	}
+
+	etag, err := client.UploadPartToS3(ctx, grant, strings.NewReader("part1-data"), 10)
+	if err != nil {
+		t.Fatalf("UploadPartToS3 failed: %v", err)
+	}
+	if etag != `"etag-part-1"` {
+		t.Fatalf("etag = %q, want %q", etag, `"etag-part-1"`)
+	}
+
+	if err := client.CompleteMultipartUpload(ctx, "job-mp", []protocol.CompletedPart{{PartNumber: 1, ETag: etag}}); err != nil {
+		t.Fatalf("CompleteMultipartUpload failed: %v", err)
+	}
+	if completeCalls != 2 {
+		t.Fatalf("completeCalls = %d, want 2", completeCalls)
+	}
+}
+
+func TestAbortMultipartUploadBenign409(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/backup-jobs/job-abort/multipart-uploads/abort" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	if err := client.AbortMultipartUpload(context.Background(), "job-abort"); err != nil {
+		t.Fatalf("expected 409 abort to be benign, got: %v", err)
+	}
+}

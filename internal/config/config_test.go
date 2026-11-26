@@ -41,6 +41,60 @@ func TestLoadRunDefaults(t *testing.T) {
 	if cfg.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "info")
 	}
+	if cfg.S3MultipartThresholdBytes != 64*1024*1024 {
+		t.Errorf("S3MultipartThresholdBytes = %d, want %d", cfg.S3MultipartThresholdBytes, 64*1024*1024)
+	}
+	if cfg.S3PartSizeBytes != 16*1024*1024 {
+		t.Errorf("S3PartSizeBytes = %d, want %d", cfg.S3PartSizeBytes, 16*1024*1024)
+	}
+}
+
+func TestLoadS3MultipartValidation(t *testing.T) {
+	baseEnv := func(extra map[string]string) func(string) string {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+			"BACKUP_KEY":         "secret-key-123",
+			"BACKUP_COMMAND":     "echo ok",
+		}
+		for k, v := range extra {
+			env[k] = v
+		}
+		return func(k string) string { return env[k] }
+	}
+	now := time.Date(2026, 11, 26, 7, 30, 5, 0, time.UTC)
+
+	t.Run("valid custom values", func(t *testing.T) {
+		cfg, err := config.Load("run", baseEnv(map[string]string{
+			"S3_MULTIPART_THRESHOLD_MB": "100",
+			"S3_PART_SIZE_MB":           "5",
+		}), now)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.S3MultipartThresholdBytes != 100*1024*1024 {
+			t.Errorf("S3MultipartThresholdBytes = %d, want %d", cfg.S3MultipartThresholdBytes, 100*1024*1024)
+		}
+		if cfg.S3PartSizeBytes != 5*1024*1024 {
+			t.Errorf("S3PartSizeBytes = %d, want %d", cfg.S3PartSizeBytes, 5*1024*1024)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"part size below 5 MiB", map[string]string{"S3_PART_SIZE_MB": "4"}},
+		{"part size non-integer", map[string]string{"S3_PART_SIZE_MB": "abc"}},
+		{"threshold zero", map[string]string{"S3_MULTIPART_THRESHOLD_MB": "0"}},
+		{"threshold negative", map[string]string{"S3_MULTIPART_THRESHOLD_MB": "-1"}},
+		{"threshold non-integer", map[string]string{"S3_MULTIPART_THRESHOLD_MB": "xyz"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Load("run", baseEnv(tc.env), now); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
 }
 
 func TestLoadMissingRequired(t *testing.T) {

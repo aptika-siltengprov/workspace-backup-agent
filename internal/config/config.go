@@ -5,24 +5,27 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Config holds validated runtime configuration for the Backup Agent.
 type Config struct {
-	MonitorURL      string
-	BackupKey       string
-	TriggerToken    string
-	BackupCommand   string
-	BackupFileName  string
-	ContentType     string
-	StorageTargetID string
-	StorageType     string
-	TmpDir          string
-	CommandTimeout  time.Duration
-	LogFormat       string
-	LogLevel        string
+	MonitorURL                string
+	BackupKey                 string
+	TriggerToken              string
+	BackupCommand             string
+	BackupFileName            string
+	ContentType               string
+	StorageTargetID           string
+	StorageType               string
+	TmpDir                    string
+	CommandTimeout            time.Duration
+	S3MultipartThresholdBytes int64
+	S3PartSizeBytes           int64
+	LogFormat                 string
+	LogLevel                  string
 }
 
 // Load parses and validates environment variables for the given subcommand ("run").
@@ -32,18 +35,20 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	}
 
 	cfg := Config{
-		MonitorURL:      strings.TrimRight(strings.TrimSpace(getenv("BACKUP_MONITOR_URL")), "/"),
-		BackupKey:       strings.TrimSpace(getenv("BACKUP_KEY")),
-		TriggerToken:    strings.TrimSpace(getenv("TRIGGER_TOKEN")),
-		BackupCommand:   strings.TrimSpace(getenv("BACKUP_COMMAND")),
-		BackupFileName:  strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
-		ContentType:     strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),
-		StorageTargetID: strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")),
-		StorageType:     strings.ToLower(strings.TrimSpace(getenv("BACKUP_STORAGE_TYPE"))),
-		TmpDir:          strings.TrimSpace(getenv("BACKUP_TMP_DIR")),
-		LogFormat:       strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
-		LogLevel:        strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))),
-		CommandTimeout:  30 * time.Minute,
+		MonitorURL:                strings.TrimRight(strings.TrimSpace(getenv("BACKUP_MONITOR_URL")), "/"),
+		BackupKey:                 strings.TrimSpace(getenv("BACKUP_KEY")),
+		TriggerToken:              strings.TrimSpace(getenv("TRIGGER_TOKEN")),
+		BackupCommand:             strings.TrimSpace(getenv("BACKUP_COMMAND")),
+		BackupFileName:            strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
+		ContentType:               strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),
+		StorageTargetID:           strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")),
+		StorageType:               strings.ToLower(strings.TrimSpace(getenv("BACKUP_STORAGE_TYPE"))),
+		TmpDir:                    strings.TrimSpace(getenv("BACKUP_TMP_DIR")),
+		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
+		LogLevel:                  strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))),
+		CommandTimeout:            30 * time.Minute,
+		S3MultipartThresholdBytes: 64 * 1024 * 1024,
+		S3PartSizeBytes:           16 * 1024 * 1024,
 	}
 
 	if cfg.MonitorURL == "" {
@@ -94,6 +99,22 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 			return Config{}, fmt.Errorf("invalid BACKUP_COMMAND_TIMEOUT %q: must be a positive duration", rawTimeout)
 		}
 		cfg.CommandTimeout = d
+	}
+
+	if rawThresh := strings.TrimSpace(getenv("S3_MULTIPART_THRESHOLD_MB")); rawThresh != "" {
+		mb, err := strconv.ParseInt(rawThresh, 10, 64)
+		if err != nil || mb <= 0 {
+			return Config{}, fmt.Errorf("invalid S3_MULTIPART_THRESHOLD_MB %q: must be a positive integer", rawThresh)
+		}
+		cfg.S3MultipartThresholdBytes = mb * 1024 * 1024
+	}
+
+	if rawPart := strings.TrimSpace(getenv("S3_PART_SIZE_MB")); rawPart != "" {
+		mb, err := strconv.ParseInt(rawPart, 10, 64)
+		if err != nil || mb < 5 {
+			return Config{}, fmt.Errorf("invalid S3_PART_SIZE_MB %q: must be an integer >= 5", rawPart)
+		}
+		cfg.S3PartSizeBytes = mb * 1024 * 1024
 	}
 
 	if cfg.LogFormat == "" {

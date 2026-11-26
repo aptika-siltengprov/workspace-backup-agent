@@ -55,6 +55,12 @@ type UploadGrant struct {
 	RequiredHeaders map[string]string `json:"required_headers"`
 }
 
+// CompletedPart identifies an uploaded S3 multipart part and its ETag.
+type CompletedPart struct {
+	PartNumber int    `json:"part_number"`
+	ETag       string `json:"etag"`
+}
+
 // ResultRequest is the payload for POST /api/backup-jobs/:id/result.
 type ResultRequest struct {
 	Status          string  `json:"status"`
@@ -149,9 +155,27 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 
 // UploadToS3 performs a single-PUT to the presigned UploadGrant URL with required_headers and no Authorization header.
 func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) error {
+	_, err := c.putToS3(ctx, grant, body, contentLength)
+	return err
+}
+
+// UploadPartToS3 uploads a single part to the presigned UploadGrant URL and returns the ETag header.
+func (c *Client) UploadPartToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) (string, error) {
+	hdr, err := c.putToS3(ctx, grant, body, contentLength)
+	if err != nil {
+		return "", err
+	}
+	etag := strings.TrimSpace(hdr.Get("ETag"))
+	if etag == "" {
+		return "", errors.New("s3 part upload response missing ETag header")
+	}
+	return etag, nil
+}
+
+func (c *Client) putToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) (http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, grant.UploadURL, body)
 	if err != nil {
-		return fmt.Errorf("build s3 upload request: %w", err)
+		return nil, fmt.Errorf("build s3 upload request: %w", err)
 	}
 	req.ContentLength = contentLength
 	for k, v := range grant.RequiredHeaders {
@@ -161,14 +185,108 @@ func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Read
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		msg := strings.ReplaceAll(err.Error(), grant.UploadURL, logging.Redact(grant.UploadURL))
-		return fmt.Errorf("s3 upload request failed: %s", logging.Redact(msg))
+		return nil, fmt.Errorf("s3 upload request failed: %s", logging.Redact(msg))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
+		return nil, fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
 	}
-	return nil
+	return resp.Header.Clone(), nil
+}
+
+// InitiateMultipartUpload calls POST /api/backup-jobs/:id/multipart-uploads.
+func (c *Client) InitiateMultipartUpload(ctx context.Context, jobID string, reqBody UploadURLRequest) error {
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return fmt.Errorf("marshal multipart init request: %w", err)
+	}
+	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/multipart-uploads"
+	return c.doJSONPostWithIdempotency(ctx, "multipart-uploads", endpoint, payload, nil)
+}
+
+// RequestPartUploadURL calls POST /api/backup-jobs/:id/multipart-uploads/parts for a specific part number.
+func (c *Client) RequestPartUploadURL(ctx context.Context, jobID string, partNumber int) (UploadGrant, error) {
+	payload, err := json.Marshal(struct {
+		PartNumber int `json:"part_number"`
+	}{PartNumber: partNumber})
+	if err != nil {
+		return UploadGrant{}, fmt.Errorf("marshal part upload-url request: %w", err)
+	}
+	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/multipart-uploads/parts"
+	var grant UploadGrant
+	if err := c.doJSONPostWithIdempotency(ctx, "multipart-uploads/parts", endpoint, payload, &grant); err != nil {
+		return UploadGrant{}, err
+	}
+	if grant.UploadURL == "" {
+		return UploadGrant{}, errors.New("part upload-url response missing upload_url")
+	}
+	return grant, nil
+}
+
+// CompleteMultipartUpload calls POST /api/backup-jobs/:id/multipart-uploads/complete.
+func (c *Client) CompleteMultipartUpload(ctx context.Context, jobID string, parts []CompletedPart) error {
+	payload, err := json.Marshal(struct {
+		Parts []CompletedPart `json:"parts"`
+	}{Parts: parts})
+	if err != nil {
+		return fmt.Errorf("marshal multipart complete request: %w", err)
+	}
+	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/multipart-uploads/complete"
+	return c.doJSONPostWithIdempotency(ctx, "multipart-uploads/complete", endpoint, payload, nil)
+}
+
+// AbortMultipartUpload calls POST /api/backup-jobs/:id/multipart-uploads/abort, treating 200 and 409 as benign.
+func (c *Client) AbortMultipartUpload(ctx context.Context, jobID string) error {
+	endpoint := c.BaseURL + "/api/backup-jobs/" + url.PathEscape(jobID) + "/multipart-uploads/abort"
+	idemKey, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	return c.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := c.newAuthJSONRequest(ctx, http.MethodPost, endpoint, []byte("{}"))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Idempotency-Key", idemKey)
+		return req, nil
+	}, func(resp *http.Response) (bool, error) {
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict {
+			return false, nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return true, &StatusError{Operation: "multipart-uploads/abort", StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
+		}
+		return false, &StatusError{Operation: "multipart-uploads/abort", StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
+	})
+}
+
+func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any) error {
+	idemKey, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	return c.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := c.newAuthJSONRequest(ctx, http.MethodPost, endpoint, payload)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Idempotency-Key", idemKey)
+		return req, nil
+	}, func(resp *http.Response) (bool, error) {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if out != nil {
+				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+					return false, fmt.Errorf("decode %s response: %w", op, err)
+				}
+			}
+			return false, nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return true, &StatusError{Operation: op, StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
+		}
+		return false, &StatusError{Operation: op, StatusCode: resp.StatusCode, Body: logging.Redact(readErrorBody(resp.Body))}
+	})
 }
 
 // StatusError represents a non-2xx HTTP response from the MeeAtWork Manager API.

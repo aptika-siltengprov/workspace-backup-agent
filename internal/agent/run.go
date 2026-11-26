@@ -105,6 +105,10 @@ func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Clie
 		return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
 	}
 
+	if cfg.S3MultipartThresholdBytes > 0 && size > cfg.S3MultipartThresholdBytes {
+		return uploadS3Multipart(ctx, cfg, client, logger, jobID, outputFile, size, digest, storageType)
+	}
+
 	grant, err := client.RequestUploadURL(ctx, jobID, protocol.UploadURLRequest{
 		FileName:      cfg.BackupFileName,
 		ContentType:   cfg.ContentType,
@@ -130,6 +134,87 @@ func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Clie
 		return fmt.Errorf("upload to s3: %w", err)
 	}
 	return nil
+}
+
+func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID, outputFile string, size int64, digest, storageType string) error {
+	err := client.InitiateMultipartUpload(ctx, jobID, protocol.UploadURLRequest{
+		FileName:      cfg.BackupFileName,
+		ContentType:   cfg.ContentType,
+		ContentLength: size,
+		SHA256:        digest,
+	})
+	if err != nil {
+		var statusErr *protocol.StatusError
+		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
+			logger.Info("s3 multipart-uploads rejected with 400; falling back to local upload", "job_id", jobID)
+			return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+		}
+		return fmt.Errorf("initiate multipart upload: %w", err)
+	}
+
+	abortOnErr := func() {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if abortErr := client.AbortMultipartUpload(abortCtx, jobID); abortErr != nil {
+			logger.Warn("failed to abort multipart upload", "job_id", jobID, "error", abortErr)
+		}
+	}
+
+	f, err := os.Open(outputFile)
+	if err != nil {
+		abortOnErr()
+		return fmt.Errorf("open backup output file for multipart upload: %w", err)
+	}
+	defer f.Close()
+
+	partSize := cfg.S3PartSizeBytes
+	if partSize <= 0 {
+		partSize = 16 * 1024 * 1024
+	}
+
+	var completed []protocol.CompletedPart
+	partNum := 1
+	for offset := int64(0); offset < size; offset += partSize {
+		curSize := partSize
+		if offset+curSize > size {
+			curSize = size - offset
+		}
+		etag, err := uploadMultipartPartWithRetry(ctx, client, jobID, partNum, f, offset, curSize)
+		if err != nil {
+			abortOnErr()
+			return fmt.Errorf("upload multipart part %d: %w", partNum, err)
+		}
+		completed = append(completed, protocol.CompletedPart{PartNumber: partNum, ETag: etag})
+		partNum++
+	}
+
+	if err := client.CompleteMultipartUpload(ctx, jobID, completed); err != nil {
+		abortOnErr()
+		return fmt.Errorf("complete multipart upload: %w", err)
+	}
+	return nil
+}
+
+func uploadMultipartPartWithRetry(ctx context.Context, client *protocol.Client, jobID string, partNum int, f *os.File, offset, length int64) (string, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		grant, err := client.RequestPartUploadURL(ctx, jobID, partNum)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sr := io.NewSectionReader(f, offset, length)
+		etag, err := client.UploadPartToS3(ctx, grant, sr, length)
+		if err == nil {
+			return etag, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
 }
 
 func uploadLocalFile(ctx context.Context, cfg config.Config, client *protocol.Client, jobID, outputFile string, size int64, digest string) error {
