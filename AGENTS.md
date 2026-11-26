@@ -23,7 +23,7 @@ go test -race ./...
 ## Git Commits
 
 - Use Conventional Commits format for the subject line (e.g., `feat(agent): ...`, `fix(protocol): ...`, `docs: ...`).
-- Keep the commit body (long description) compact: **max 4 lines**.
+- Keep the commit body (long description) compact: **max 16 words** and **max 4 lines**.
 
 ## Agent Docs & Standards
 
