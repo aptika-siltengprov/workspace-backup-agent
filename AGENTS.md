@@ -1,13 +1,28 @@
-## Agent skills
+# AGENTS.md
 
-### Issue tracker
+Client-side Go **Backup Agent** (`meeatwork-worspace-agent-golang`) for the MeeAtWork backup protocol.
 
-Issues and specs are tracked as local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+## Project Layout
 
-### Triage labels
+- `cmd/meeatwork-worspace-agent-golang/` — thin CLI entrypoint (`serve` / `run`), signal handling, and wiring only.
+- `internal/config/` — environment-variable parsing, defaults, and strict startup validation.
+- `internal/cron/` — zero-dependency 5-field UTC cron parser and scheduler.
+- `internal/protocol/` — MeeAtWork HTTP API client, S3 single-PUT / Multipart Upload, and Local direct upload.
+- `internal/agent/` — core orchestration: single-flight runner, Pre-flight Check, Backup Command staging/hashing, heartbeat lifecycle, and HTTP trigger server.
 
-Uses the default five canonical triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+## Verification
 
-### Domain docs
+Every Go change must pass:
 
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+```
+
+## Agent Docs & Standards
+
+- **Go coding & testing standards:** `docs/agents/go-standards.md` (stdlib-first, error wrapping, `context.Context`, `log/slog`, secret redaction, `httptest` seams).
+- **Domain glossary & ADRs:** `GLOSSARY.md` and `docs/adr/` at repo root. See `docs/agents/domain.md`.
+- **Issue tracker:** Local markdown specs and tickets under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+- **Triage labels:** `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
