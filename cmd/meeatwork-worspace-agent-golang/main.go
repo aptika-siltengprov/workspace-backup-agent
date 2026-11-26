@@ -26,7 +26,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := logging.New(cfg.LogFormat, cfg.LogLevel, os.Stdout, cfg.BackupKey)
+	logger := logging.New(cfg.LogFormat, cfg.LogLevel, os.Stdout, cfg.BackupKey, cfg.TriggerToken)
 	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -13,6 +13,7 @@ import (
 type Config struct {
 	MonitorURL      string
 	BackupKey       string
+	TriggerToken    string
 	BackupCommand   string
 	BackupFileName  string
 	ContentType     string
@@ -32,6 +33,7 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	cfg := Config{
 		MonitorURL:      strings.TrimRight(strings.TrimSpace(getenv("BACKUP_MONITOR_URL")), "/"),
 		BackupKey:       strings.TrimSpace(getenv("BACKUP_KEY")),
+		TriggerToken:    strings.TrimSpace(getenv("TRIGGER_TOKEN")),
 		BackupCommand:   strings.TrimSpace(getenv("BACKUP_COMMAND")),
 		BackupFileName:  strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
 		ContentType:     strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),

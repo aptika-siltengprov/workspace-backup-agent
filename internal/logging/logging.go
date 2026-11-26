@@ -31,8 +31,13 @@ func New(format, level string, w io.Writer, secrets ...string) *slog.Logger {
 	opts := &slog.HandlerOptions{
 		Level: lvl,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Value.Kind() == slog.KindString {
+			switch a.Value.Kind() {
+			case slog.KindString:
 				return slog.String(a.Key, Redact(a.Value.String(), filtered...))
+			case slog.KindAny:
+				if err, ok := a.Value.Any().(error); ok {
+					return slog.String(a.Key, Redact(err.Error(), filtered...))
+				}
 			}
 			return a
 		},

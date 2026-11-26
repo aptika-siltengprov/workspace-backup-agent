@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"meeatwork-worspace-agent-golang/internal/config"
+	"meeatwork-worspace-agent-golang/internal/logging"
 	"meeatwork-worspace-agent-golang/internal/protocol"
 )
 
@@ -34,7 +35,7 @@ func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, lo
 		defer cancel()
 		if repErr := client.ReportResult(reportCtx, jobID, protocol.ResultRequest{
 			Status:       "failed",
-			ErrorMessage: runErr.Error(),
+			ErrorMessage: logging.Redact(runErr.Error(), cfg.BackupKey, cfg.TriggerToken),
 		}); repErr != nil {
 			logger.Warn("failed to report job failure", "job_id", jobID, "err", repErr)
 		}
@@ -138,13 +139,13 @@ func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile 
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("open file: %w", err)
 	}
 	defer f.Close()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+		return "", fmt.Errorf("hash file: %w", err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

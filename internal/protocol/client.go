@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"meeatwork-worspace-agent-golang/internal/logging"
 )
 
 // Client communicates with the MeeAtWork Manager HTTP API and S3 presigned URLs.
@@ -93,8 +95,7 @@ func (c *Client) StartBackupJob(ctx context.Context, storageTargetID string) (st
 			return true, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			return false, fmt.Errorf("start backup job failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			return false, fmt.Errorf("start backup job failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 		}
 		var out struct {
 			JobID string `json:"job_id"`
@@ -132,8 +133,7 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return UploadGrant{}, fmt.Errorf("upload-url failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return UploadGrant{}, fmt.Errorf("upload-url failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 
 	var grant UploadGrant
@@ -159,13 +159,13 @@ func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Read
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("s3 upload request failed: %w", err)
+		msg := strings.ReplaceAll(err.Error(), grant.UploadURL, logging.Redact(grant.UploadURL))
+		return fmt.Errorf("s3 upload request failed: %s", logging.Redact(msg))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 	return nil
 }
@@ -190,8 +190,7 @@ func (c *Client) ReportResult(ctx context.Context, jobID string, result ResultRe
 			return true, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			return false, fmt.Errorf("report result failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			return false, fmt.Errorf("report result failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 		}
 		var out struct {
 			Status string `json:"status"`
@@ -218,7 +217,7 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 
 		req, err := buildReq()
 		if err != nil {
-			return err
+			return fmt.Errorf("build request: %w", err)
 		}
 
 		resp, err := c.HTTPClient.Do(req)
@@ -293,4 +292,9 @@ func newUUIDv4() (string, error) {
 		hex.EncodeToString(b[8:10]),
 		hex.EncodeToString(b[10:16]),
 	), nil
+}
+
+func readErrorBody(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, 1024))
+	return strings.TrimSpace(string(b))
 }
