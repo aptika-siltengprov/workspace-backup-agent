@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -129,7 +130,11 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return UploadGrant{}, fmt.Errorf("upload-url failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+		return UploadGrant{}, &StatusError{
+			Operation:  "upload-url",
+			StatusCode: resp.StatusCode,
+			Body:       readErrorBody(resp.Body),
+		}
 	}
 
 	var grant UploadGrant
@@ -162,6 +167,45 @@ func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Read
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("s3 upload failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
+	}
+	return nil
+}
+
+// StatusError represents a non-2xx HTTP response from the MeeAtWork Manager API.
+type StatusError struct {
+	Operation  string
+	StatusCode int
+	Body       string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s failed with status %d: %s", e.Operation, e.StatusCode, e.Body)
+}
+
+// UploadLocal streams the staged archive directly to MeeAtWork via PUT /api/backup-jobs/:id/upload.
+func (c *Client) UploadLocal(ctx context.Context, jobID, fileName, contentType, sha256Hex string, body io.Reader, contentLength int64) error {
+	endpoint := fmt.Sprintf("%s/api/backup-jobs/%s/upload?file_name=%s", c.BaseURL, jobID, url.QueryEscape(fileName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, body)
+	if err != nil {
+		return fmt.Errorf("build local upload request: %w", err)
+	}
+	req.ContentLength = contentLength
+	req.Header.Set("Authorization", "Bearer "+c.BackupKey)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-Content-SHA256", sha256Hex)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("local upload request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &StatusError{
+			Operation:  "local upload",
+			StatusCode: resp.StatusCode,
+			Body:       logging.Redact(readErrorBody(resp.Body)),
+		}
 	}
 	return nil
 }

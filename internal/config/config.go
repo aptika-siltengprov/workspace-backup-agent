@@ -18,6 +18,7 @@ type Config struct {
 	BackupFileName  string
 	ContentType     string
 	StorageTargetID string
+	StorageType     string
 	TmpDir          string
 	CommandTimeout  time.Duration
 	LogFormat       string
@@ -38,6 +39,7 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 		BackupFileName:  strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
 		ContentType:     strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),
 		StorageTargetID: strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")),
+		StorageType:     strings.ToLower(strings.TrimSpace(getenv("BACKUP_STORAGE_TYPE"))),
 		TmpDir:          strings.TrimSpace(getenv("BACKUP_TMP_DIR")),
 		LogFormat:       strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
 		LogLevel:        strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))),
@@ -73,6 +75,15 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	if cfg.ContentType == "" {
 		cfg.ContentType = "application/gzip"
 	}
+	if cfg.StorageType == "" {
+		cfg.StorageType = "auto"
+	}
+	switch cfg.StorageType {
+	case "auto", "s3", "local":
+	default:
+		return Config{}, fmt.Errorf("invalid BACKUP_STORAGE_TYPE %q: must be auto, s3, or local", cfg.StorageType)
+	}
+
 	if cfg.TmpDir == "" {
 		cfg.TmpDir = os.TempDir()
 	}

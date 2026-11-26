@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,24 +76,8 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 		return fmt.Errorf("hash backup output file: %w", err)
 	}
 
-	grant, err := client.RequestUploadURL(ctx, jobID, protocol.UploadURLRequest{
-		FileName:      cfg.BackupFileName,
-		ContentType:   cfg.ContentType,
-		ContentLength: info.Size(),
-		SHA256:        digest,
-	})
-	if err != nil {
-		return fmt.Errorf("request upload url: %w", err)
-	}
-
-	f, err := os.Open(outputFile)
-	if err != nil {
-		return fmt.Errorf("open backup output file for upload: %w", err)
-	}
-	defer f.Close()
-
-	if err := client.UploadToS3(ctx, grant, f, info.Size()); err != nil {
-		return fmt.Errorf("upload to s3: %w", err)
+	if err := uploadArchive(ctx, cfg, client, logger, jobID, outputFile, info.Size(), digest); err != nil {
+		return err
 	}
 
 	duration := time.Since(startTime).Seconds()
@@ -106,6 +92,56 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 	}
 
 	logger.Info("backup job completed", "job_id", jobID, "file_name", cfg.BackupFileName, "bytes_uploaded", info.Size())
+	return nil
+}
+
+func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID, outputFile string, size int64, digest string) error {
+	storageType := cfg.StorageType
+	if storageType == "" {
+		storageType = "auto"
+	}
+
+	if storageType == "local" {
+		return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+	}
+
+	grant, err := client.RequestUploadURL(ctx, jobID, protocol.UploadURLRequest{
+		FileName:      cfg.BackupFileName,
+		ContentType:   cfg.ContentType,
+		ContentLength: size,
+		SHA256:        digest,
+	})
+	if err != nil {
+		var statusErr *protocol.StatusError
+		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
+			logger.Info("s3 upload-url rejected with 400; falling back to local upload", "job_id", jobID)
+			return uploadLocalFile(ctx, cfg, client, jobID, outputFile, size, digest)
+		}
+		return fmt.Errorf("request upload url: %w", err)
+	}
+
+	f, err := os.Open(outputFile)
+	if err != nil {
+		return fmt.Errorf("open backup output file for upload: %w", err)
+	}
+	defer f.Close()
+
+	if err := client.UploadToS3(ctx, grant, f, size); err != nil {
+		return fmt.Errorf("upload to s3: %w", err)
+	}
+	return nil
+}
+
+func uploadLocalFile(ctx context.Context, cfg config.Config, client *protocol.Client, jobID, outputFile string, size int64, digest string) error {
+	f, err := os.Open(outputFile)
+	if err != nil {
+		return fmt.Errorf("open backup output file for local upload: %w", err)
+	}
+	defer f.Close()
+
+	if err := client.UploadLocal(ctx, jobID, cfg.BackupFileName, cfg.ContentType, digest, f, size); err != nil {
+		return fmt.Errorf("upload local: %w", err)
+	}
 	return nil
 }
 

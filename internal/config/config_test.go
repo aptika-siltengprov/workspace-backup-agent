@@ -98,3 +98,49 @@ func TestLoadInvalidBackupFileName(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadStorageType(t *testing.T) {
+	baseEnv := func(storageType string) func(string) string {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "http://localhost:8080",
+			"BACKUP_KEY":         "k",
+			"BACKUP_COMMAND":     "echo hi",
+		}
+		if storageType != "" {
+			env["BACKUP_STORAGE_TYPE"] = storageType
+		}
+		return func(k string) string { return env[k] }
+	}
+
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{"", "auto"},
+		{"auto", "auto"},
+		{"AUTO", "auto"},
+		{"s3", "s3"},
+		{"local", "local"},
+		{" Local ", "local"},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.raw, func(t *testing.T) {
+			cfg, err := config.Load("run", baseEnv(tc.raw), time.Now().UTC())
+			if err != nil {
+				t.Fatalf("unexpected error for BACKUP_STORAGE_TYPE=%q: %v", tc.raw, err)
+			}
+			if cfg.StorageType != tc.want {
+				t.Fatalf("got StorageType=%q, want %q", cfg.StorageType, tc.want)
+			}
+		})
+	}
+
+	for _, invalid := range []string{"sftp", "gcs", "invalid"} {
+		t.Run("invalid_"+invalid, func(t *testing.T) {
+			_, err := config.Load("run", baseEnv(invalid), time.Now().UTC())
+			if err == nil {
+				t.Fatalf("expected error for BACKUP_STORAGE_TYPE=%q, got nil", invalid)
+			}
+		})
+	}
+}

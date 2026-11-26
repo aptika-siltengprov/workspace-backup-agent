@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,5 +191,42 @@ func TestReportResultAllowsFailedAckWhenReportingFailure(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("expected nil when reporting failed status and receiving status=failed ack, got %v", err)
+	}
+}
+
+func TestUploadLocal(t *testing.T) {
+	payload := "local-backup-archive-bytes"
+	wantSHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Fatalf("expected PUT, got %s", r.Method)
+		}
+		if r.URL.Path != "/api/backup-jobs/job-99/upload" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("file_name"); got != "my backup.tar.gz" {
+			t.Fatalf("unexpected file_name query: %q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer secret-key" {
+			t.Fatalf("unexpected Authorization header: %q", got)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/gzip" {
+			t.Fatalf("unexpected Content-Type: %q", got)
+		}
+		if got := r.Header.Get("X-Content-SHA256"); got != wantSHA {
+			t.Fatalf("unexpected X-Content-SHA256: %q", got)
+		}
+		if r.ContentLength != int64(len(payload)) {
+			t.Fatalf("unexpected Content-Length: %d", r.ContentLength)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	err := client.UploadLocal(context.Background(), "job-99", "my backup.tar.gz", "application/gzip", wantSHA, strings.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		t.Fatalf("UploadLocal failed: %v", err)
 	}
 }

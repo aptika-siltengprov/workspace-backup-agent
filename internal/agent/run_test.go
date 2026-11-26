@@ -145,3 +145,210 @@ func TestRunOnceCommandFailureReportsFailedAndCleansUp(t *testing.T) {
 		t.Errorf("expected temp dir to be cleaned up, found %d entries", len(entries))
 	}
 }
+
+func TestRunOnceLocalUploadEndToEnd(t *testing.T) {
+	var uploadURLCalled bool
+	var localUploadCalled bool
+	var gotSHA256 string
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-local-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-local-1/upload-url":
+			uploadURLCalled = true
+			w.WriteHeader(http.StatusBadRequest)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/backup-jobs/job-local-1/upload":
+			localUploadCalled = true
+			gotSHA256 = r.Header.Get("X-Content-SHA256")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-local-1/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "success"})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:     mgrSrv.URL,
+		BackupKey:      "key-123",
+		BackupCommand:  `printf "hello-local" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName: "local.tar.gz",
+		ContentType:    "application/gzip",
+		StorageType:    "local",
+		TmpDir:         t.TempDir(),
+		CommandTimeout: 10 * time.Second,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if uploadURLCalled {
+		t.Error("expected upload-url not to be called in explicit local mode")
+	}
+	if !localUploadCalled {
+		t.Error("expected local upload endpoint to be called")
+	}
+	if len(gotSHA256) != 64 {
+		t.Errorf("expected 64-char X-Content-SHA256, got %q", gotSHA256)
+	}
+	if gotResult.Status != "success" {
+		t.Errorf("result status = %q, want success", gotResult.Status)
+	}
+}
+
+func TestRunOnceAutoFallbackS3ToLocal(t *testing.T) {
+	var uploadURLCalled bool
+	var localUploadCalled bool
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-auto-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-auto-1/upload-url":
+			uploadURLCalled = true
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"storage target type is local, not s3"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/backup-jobs/job-auto-1/upload":
+			localUploadCalled = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-auto-1/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "success"})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:     mgrSrv.URL,
+		BackupKey:      "key-123",
+		BackupCommand:  `printf "hello-auto" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName: "auto.tar.gz",
+		ContentType:    "application/gzip",
+		StorageType:    "auto",
+		TmpDir:         t.TempDir(),
+		CommandTimeout: 10 * time.Second,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if !uploadURLCalled || !localUploadCalled {
+		t.Errorf("expected both upload-url (%v) and local upload (%v) to be called", uploadURLCalled, localUploadCalled)
+	}
+	if gotResult.Status != "success" {
+		t.Errorf("result status = %q, want success", gotResult.Status)
+	}
+}
+
+func TestRunOnceExplicitS3DoesNotFallbackOn400(t *testing.T) {
+	var localUploadCalled bool
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-s3-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-s3-1/upload-url":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"storage target type mismatch"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/backup-jobs/job-s3-1/upload":
+			localUploadCalled = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-s3-1/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "failed"})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:     mgrSrv.URL,
+		BackupKey:      "key-123",
+		BackupCommand:  `printf "hello-s3" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName: "s3.tar.gz",
+		ContentType:    "application/gzip",
+		StorageType:    "s3",
+		TmpDir:         t.TempDir(),
+		CommandTimeout: 10 * time.Second,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err == nil {
+		t.Fatal("expected RunOnce to fail when explicit s3 receives 400")
+	}
+	if localUploadCalled {
+		t.Error("expected local upload not to be called in explicit s3 mode")
+	}
+	if gotResult.Status != "failed" {
+		t.Errorf("result status = %q, want failed", gotResult.Status)
+	}
+}
+
+func TestRunOnceLocalDigestMismatchReportsFailed(t *testing.T) {
+	var gotResult protocol.ResultRequest
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/start":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-local-err"})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/backup-jobs/job-local-err/upload":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"sha256 digest mismatch"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-local-err/result":
+			_ = json.NewDecoder(r.Body).Decode(&gotResult)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "failed"})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer mgrSrv.Close()
+
+	cfg := config.Config{
+		MonitorURL:     mgrSrv.URL,
+		BackupKey:      "key-123",
+		BackupCommand:  `printf "hello-bad" > "$BACKUP_OUTPUT_FILE"`,
+		BackupFileName: "bad.tar.gz",
+		ContentType:    "application/gzip",
+		StorageType:    "local",
+		TmpDir:         t.TempDir(),
+		CommandTimeout: 10 * time.Second,
+	}
+
+	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := agent.RunOnce(context.Background(), cfg, client, logger); err == nil {
+		t.Fatal("expected RunOnce to fail on local digest mismatch 400")
+	}
+	if gotResult.Status != "failed" {
+		t.Errorf("result status = %q, want failed", gotResult.Status)
+	}
+	if !strings.Contains(gotResult.ErrorMessage, "digest mismatch") {
+		t.Errorf("error_message = %q, expected it to contain 'digest mismatch'", gotResult.ErrorMessage)
+	}
+}
