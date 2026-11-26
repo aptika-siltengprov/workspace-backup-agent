@@ -1,0 +1,50 @@
+# Example sidecar Docker Compose configuration for MeeAtWork Backup Agent.
+# Bind the HTTP trigger port only to your Tailscale IP (replace 100.x.y.z).
+
+services:
+  # Example 1: Laravel project sidecar (MySQL/MariaDB + storage)
+  laravel-backup-agent:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "100.x.y.z:9090:9090"
+    environment:
+      BACKUP_MONITOR_URL: "https://monitor.example.com"
+      BACKUP_KEY: "replace-with-project-backup-key"
+      AGENT_MODE: "both"
+      TRIGGER_TOKEN: "replace-with-trigger-token"
+      BACKUP_CRON: "0 2 * * *"
+      LISTEN_ADDR: ":9090"
+      BACKUP_FILE_NAME: "laravel-{{timestamp}}.tar.gz"
+      BACKUP_COMMAND: >-
+        mkdir -p /tmp/stage &&
+        mysqldump -h db -u app -p"$DB_PASSWORD" app > /tmp/stage/db.sql &&
+        tar -czf "$BACKUP_OUT" -C /tmp/stage db.sql -C /var/www/html storage/app &&
+        rm -rf /tmp/stage
+    volumes:
+      - laravel_storage:/var/www/html/storage/app:ro
+
+  # Example 2: Strapi project sidecar (PostgreSQL + uploads)
+  strapi-backup-agent:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "100.x.y.z:9091:9090"
+    environment:
+      BACKUP_MONITOR_URL: "https://monitor.example.com"
+      BACKUP_KEY: "replace-with-strapi-backup-key"
+      AGENT_MODE: "trigger"
+      TRIGGER_TOKEN: "replace-with-strapi-trigger-token"
+      LISTEN_ADDR: ":9090"
+      BACKUP_FILE_NAME: "strapi-{{timestamp}}.tar.gz"
+      BACKUP_COMMAND: >-
+        mkdir -p /tmp/stage &&
+        PGPASSWORD="$DB_PASSWORD" pg_dump -h postgres -U strapi strapi > /tmp/stage/db.sql &&
+        tar -czf "$BACKUP_OUT" -C /tmp/stage db.sql -C /srv/app public/uploads &&
+        rm -rf /tmp/stage
+    volumes:
+      - strapi_uploads:/srv/app/public/uploads:ro
+
+volumes:
+  laravel_storage:
+  strapi_uploads:
