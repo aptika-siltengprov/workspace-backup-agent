@@ -45,7 +45,9 @@ func NewServer(cfg config.Config, client *protocol.Client, logger *slog.Logger) 
 		baseCtx: context.Background(),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("POST /api/backup/trigger", s.handleTrigger)
+	if cfg.AgentMode != "self" {
+		s.mux.HandleFunc("POST /api/backup/trigger", s.handleTrigger)
+	}
 	return s
 }
 
@@ -84,11 +86,14 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.wg.Done()
 		defer s.running.Store(false)
-		s.runTriggered(req)
+		s.runTriggered(s.baseCtx, req)
 	}()
 }
 
 func (s *Server) authorized(header string) bool {
+	if s.cfg.TriggerToken == "" {
+		return false
+	}
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
 		return false
@@ -97,20 +102,21 @@ func (s *Server) authorized(header string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.TriggerToken)) == 1
 }
 
-func (s *Server) runTriggered(req triggerRequest) {
+func (s *Server) runTriggered(ctx context.Context, req triggerRequest) {
 	startTime := time.Now()
-	if err := s.client.Heartbeat(s.baseCtx, req.JobID); err != nil {
+	if err := s.client.Heartbeat(ctx, req.JobID); err != nil {
 		s.logger.Warn("initial heartbeat failed; aborting triggered job", "job_id", req.JobID, "err", err)
 		return
 	}
 
 	cfg := s.cfg
+	cfg.BackupFileName = cfg.ExpandBackupFileName(startTime)
 	if req.StorageTargetID != "" {
 		cfg.StorageTargetID = req.StorageTargetID
 	}
 	s.logger.Info("triggered backup job started", "job_id", req.JobID, "file_name", cfg.BackupFileName)
 
-	if err := runJobWithHeartbeat(s.baseCtx, cfg, s.client, s.logger, req.JobID, startTime); err != nil {
+	if err := runJobWithHeartbeat(ctx, cfg, s.client, s.logger, req.JobID, startTime); err != nil {
 		s.logger.Error("triggered backup job failed", "job_id", req.JobID, "err", err)
 	}
 }
@@ -138,8 +144,8 @@ func (s *Server) RunScheduledTick(ctx context.Context) {
 		return
 	}
 
-	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.BackupFileName)
-	if err := RunOnce(s.baseCtx, s.cfg, s.client, s.logger); err != nil {
+	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(time.Now()))
+	if err := RunOnce(ctx, s.cfg, s.client, s.logger); err != nil {
 		s.logger.Error("scheduled backup job failed", "err", err)
 	}
 }

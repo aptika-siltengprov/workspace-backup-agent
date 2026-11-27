@@ -25,6 +25,7 @@ import (
 // RunOnce executes a single self-initiated backup job: start -> command -> hash -> S3 single-PUT -> result.
 func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
 	startTime := time.Now()
+	cfg.BackupFileName = cfg.ExpandBackupFileName(startTime)
 
 	jobID, err := client.StartBackupJob(ctx, cfg.StorageTargetID)
 	if err != nil {
@@ -186,23 +187,20 @@ func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Clie
 		return uploadLocalFile(ctx, cfg, client, up)
 	}
 
-	if cfg.S3MultipartThresholdBytes > 0 && up.size > cfg.S3MultipartThresholdBytes {
-		return uploadS3Multipart(ctx, cfg, client, logger, up, storageType)
-	}
-
-	grant, err := client.RequestUploadURL(ctx, up.jobID, protocol.UploadURLRequest{
+	uploadReq := protocol.UploadURLRequest{
 		FileName:      cfg.BackupFileName,
 		ContentType:   cfg.ContentType,
 		ContentLength: up.size,
 		SHA256:        up.digest,
-	})
+	}
+
+	if cfg.S3MultipartThresholdBytes > 0 && up.size > cfg.S3MultipartThresholdBytes {
+		return uploadS3Multipart(ctx, cfg, client, logger, up, storageType, uploadReq)
+	}
+
+	grant, err := client.RequestUploadURL(ctx, up.jobID, uploadReq)
 	if err != nil {
-		var statusErr *protocol.StatusError
-		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
-			logger.Info("s3 upload-url rejected with 400; falling back to local upload", "job_id", up.jobID)
-			return uploadLocalFile(ctx, cfg, client, up)
-		}
-		return fmt.Errorf("request upload url: %w", err)
+		return handleUploadInitError(ctx, cfg, client, logger, up, storageType, "s3 upload-url", "request upload url", err)
 	}
 
 	f, err := os.Open(up.outputFile)
@@ -217,20 +215,26 @@ func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Clie
 	return nil
 }
 
-func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload, storageType string) error {
-	err := client.InitiateMultipartUpload(ctx, up.jobID, protocol.UploadURLRequest{
-		FileName:      cfg.BackupFileName,
-		ContentType:   cfg.ContentType,
-		ContentLength: up.size,
-		SHA256:        up.digest,
-	})
-	if err != nil {
-		var statusErr *protocol.StatusError
-		if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
-			logger.Info("s3 multipart-uploads rejected with 400; falling back to local upload", "job_id", up.jobID)
-			return uploadLocalFile(ctx, cfg, client, up)
-		}
-		return fmt.Errorf("initiate multipart upload: %w", err)
+func handleUploadInitError(
+	ctx context.Context,
+	cfg config.Config,
+	client *protocol.Client,
+	logger *slog.Logger,
+	up archiveUpload,
+	storageType, opLogName, opErrName string,
+	err error,
+) error {
+	var statusErr *protocol.StatusError
+	if storageType == "auto" && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
+		logger.Info(opLogName+" rejected with 400; falling back to local upload", "job_id", up.jobID)
+		return uploadLocalFile(ctx, cfg, client, up)
+	}
+	return fmt.Errorf("%s: %w", opErrName, err)
+}
+
+func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload, storageType string, uploadReq protocol.UploadURLRequest) error {
+	if err := client.InitiateMultipartUpload(ctx, up.jobID, uploadReq); err != nil {
+		return handleUploadInitError(ctx, cfg, client, logger, up, storageType, "s3 multipart-uploads", "initiate multipart upload", err)
 	}
 
 	abortOnErr := func() {

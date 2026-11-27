@@ -31,6 +31,17 @@ func TestTriggerServer(t *testing.T) {
 		}
 	})
 
+	t.Run("trigger endpoint disabled in self mode even with empty token", func(t *testing.T) {
+		srv := agent.NewServer(config.Config{AgentMode: "self"}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		req := httptest.NewRequest(http.MethodPost, "/api/backup/trigger", bytes.NewBufferString(`{"job_id":"j1"}`))
+		req.Header.Set("Authorization", "Bearer ")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("POST /api/backup/trigger in self mode status = %d, want 404", rec.Code)
+		}
+	})
+
 	t.Run("trigger 401 on missing or invalid token", func(t *testing.T) {
 		srv := agent.NewServer(config.Config{TriggerToken: "secret"}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		for _, auth := range []string{"", "Basic abc", "Bearer wrong"} {

@@ -18,7 +18,7 @@ import (
 	"meeatwork-worspace-agent-golang/internal/logging"
 )
 
-// Client communicates with the MeeAtWork Manager HTTP API and S3 presigned URLs.
+// Client communicates with the MeeAtWork Manager HTTP API and S3 UploadGrant URLs.
 type Client struct {
 	BaseURL     string
 	BackupKey   string
@@ -100,7 +100,7 @@ func (c *Client) StartBackupJob(ctx context.Context, storageTargetID string) (st
 			return true, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return false, fmt.Errorf("start backup job failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+			return false, fmt.Errorf("start backup job failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
 		}
 		var out struct {
 			JobID string `json:"job_id"`
@@ -153,13 +153,13 @@ func (c *Client) RequestUploadURL(ctx context.Context, jobID string, reqBody Upl
 	return grant, nil
 }
 
-// UploadToS3 performs a single-PUT to the presigned UploadGrant URL with required_headers and no Authorization header.
+// UploadToS3 performs a single-PUT to the UploadGrant URL with required_headers and no Authorization header.
 func (c *Client) UploadToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) error {
 	_, err := c.putToS3(ctx, grant, body, contentLength)
 	return err
 }
 
-// UploadPartToS3 uploads a single part to the presigned UploadGrant URL and returns the ETag header.
+// UploadPartToS3 uploads a single part to the UploadGrant URL and returns the ETag header.
 func (c *Client) UploadPartToS3(ctx context.Context, grant UploadGrant, body io.Reader, contentLength int64) (string, error) {
 	hdr, err := c.putToS3(ctx, grant, body, contentLength)
 	if err != nil {
@@ -296,7 +296,7 @@ func (c *Client) CheckActiveBackup(ctx context.Context) (bool, error) {
 func (c *Client) doJSONPostWithIdempotency(ctx context.Context, op, endpoint string, payload []byte, out any, extraOK ...int) error {
 	idemKey, err := newUUIDv4()
 	if err != nil {
-		return err
+		return fmt.Errorf("generate idempotency key: %w", err)
 	}
 	return c.doWithRetry(ctx, func() (*http.Request, error) {
 		req, err := c.newAuthJSONRequest(ctx, http.MethodPost, endpoint, payload)
@@ -383,7 +383,7 @@ func (c *Client) ReportResult(ctx context.Context, jobID string, result ResultRe
 			return true, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return false, fmt.Errorf("report result failed with status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+			return false, fmt.Errorf("report result failed with status %d: %s", resp.StatusCode, logging.Redact(readErrorBody(resp.Body)))
 		}
 		var out struct {
 			Status string `json:"status"`

@@ -304,7 +304,7 @@ func TestLoadServeTriggerMode(t *testing.T) {
 			t.Fatal("expected error for invalid BACKUP_CRON, got nil")
 		}
 
-		env["BACKUP_CRON"] = "@daily"
+		env["BACKUP_SCHEDULE"] = "@daily"
 		cfg, err := config.Load("serve", func(k string) string { return env[k] }, now)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -314,6 +314,10 @@ func TestLoadServeTriggerMode(t *testing.T) {
 		}
 		if cfg.PreflightTimeout != 5*time.Second {
 			t.Fatalf("PreflightTimeout = %v, want 5s", cfg.PreflightTimeout)
+		}
+		later := now.Add(2 * time.Hour)
+		if got := cfg.ExpandBackupFileName(later); got != "backup-20261126T093005Z.tar.gz" {
+			t.Fatalf("ExpandBackupFileName = %q, want backup-20261126T093005Z.tar.gz", got)
 		}
 	})
 }

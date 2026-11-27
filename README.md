@@ -5,15 +5,15 @@ Client-side Go **Backup Agent** for the MeeAtWork backup protocol.
 ## Usage: `serve` vs `run`
 
 - `meeatwork-worspace-agent-golang run` — executes a single **Backup Job** immediately and exits.
-- `meeatwork-worspace-agent-golang serve` — runs as a long-lived sidecar daemon (default container command), serving `GET /healthz` and `POST /api/backup/trigger` and/or running the UTC cron scheduler depending on `AGENT_MODE`.
+- `meeatwork-worspace-agent-golang serve` — runs as a long-lived sidecar Backup Agent (default container command), serving `GET /healthz` and `POST /api/backup/trigger` and/or running the UTC cron scheduler depending on `AGENT_MODE`.
 
 ## `AGENT_MODE` Options (`serve` only)
 
 | Mode | HTTP Trigger (`POST /api/backup/trigger`) | UTC Cron Scheduler | Required Env Vars |
 | :--- | :--- | :--- | :--- |
 | `trigger` (default) | Enabled | Disabled | `TRIGGER_TOKEN` |
-| `self` | Disabled | Enabled | `BACKUP_CRON` |
-| `both` | Enabled | Enabled | `TRIGGER_TOKEN`, `BACKUP_CRON` |
+| `self` | Disabled | Enabled | `BACKUP_SCHEDULE` |
+| `both` | Enabled | Enabled | `TRIGGER_TOKEN`, `BACKUP_SCHEDULE` |
 
 ## Offline Policy (`skip`)
 
@@ -28,7 +28,7 @@ In `self` and `both` modes, before running a scheduled **Backup Job**, the agent
 | `BACKUP_COMMAND` | — | `run` or `serve` | Shell command executed via `bash -o pipefail -c` to produce the backup archive at `$BACKUP_OUTPUT_FILE`. |
 | `AGENT_MODE` | `trigger` | `serve` (optional) | One of `trigger`, `self`, `both`. |
 | `TRIGGER_TOKEN` | — | `serve` with `AGENT_MODE=trigger` or `both` | Bearer token required on `POST /api/backup/trigger`. |
-| `BACKUP_CRON` | — | `serve` with `AGENT_MODE=self` or `both` | 5-field UTC cron expression (e.g. `0 2 * * *`). |
+| `BACKUP_SCHEDULE` | — | `serve` with `AGENT_MODE=self` or `both` | 5-field UTC cron expression (e.g. `0 2 * * *`). |
 | `LISTEN_ADDR` | `:9090` | `serve` (optional) | HTTP listen address for `/healthz` and `/api/backup/trigger`. |
 | `PREFLIGHT_TIMEOUT` | `5s` | `serve` (optional) | Positive Go duration for Pre-flight Check timeout. |
 | `BACKUP_FILE_NAME` | `backup-{{timestamp}}.tar.gz` | Optional | Output filename (basename only; `{{timestamp}}` expands to UTC `YYYYMMDDTHHMMSSZ`). |

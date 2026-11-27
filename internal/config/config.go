@@ -19,6 +19,7 @@ type Config struct {
 	TriggerToken              string
 	BackupCommand             string
 	BackupFileName            string
+	BackupFileNameTemplate    string
 	ContentType               string
 	StorageTargetID           string
 	StorageType               string
@@ -93,33 +94,33 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 			return Config{}, errors.New("TRIGGER_TOKEN is required when AGENT_MODE is trigger or both")
 		}
 
-		cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_CRON"))
+		cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_SCHEDULE"))
+		if cfg.BackupCron == "" {
+			cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_CRON"))
+		}
 		if cfg.AgentMode == "self" || cfg.AgentMode == "both" {
 			if cfg.BackupCron == "" {
-				return Config{}, errors.New("BACKUP_CRON is required when AGENT_MODE is self or both")
+				return Config{}, errors.New("BACKUP_SCHEDULE is required when AGENT_MODE is self or both")
 			}
 			if _, err := cron.Parse(cfg.BackupCron); err != nil {
-				return Config{}, fmt.Errorf("invalid BACKUP_CRON %q: %w", cfg.BackupCron, err)
+				return Config{}, fmt.Errorf("invalid BACKUP_SCHEDULE %q: %w", cfg.BackupCron, err)
 			}
 		}
 
-		cfg.PreflightTimeout = 5 * time.Second
-		if raw := strings.TrimSpace(getenv("PREFLIGHT_TIMEOUT")); raw != "" {
-			d, err := time.ParseDuration(raw)
-			if err != nil || d <= 0 {
-				return Config{}, fmt.Errorf("invalid PREFLIGHT_TIMEOUT %q", raw)
-			}
-			cfg.PreflightTimeout = d
+		var err error
+		cfg.PreflightTimeout, err = parsePositiveDurationEnv(getenv, "PREFLIGHT_TIMEOUT", 5*time.Second)
+		if err != nil {
+			return Config{}, err
 		}
 	}
 
 	rawFileName := getenv("BACKUP_FILE_NAME")
 	if rawFileName == "" {
-		cfg.BackupFileName = "backup-{{timestamp}}.tar.gz"
+		cfg.BackupFileNameTemplate = "backup-{{timestamp}}.tar.gz"
 	} else {
-		cfg.BackupFileName = strings.TrimSpace(rawFileName)
+		cfg.BackupFileNameTemplate = strings.TrimSpace(rawFileName)
 	}
-	cfg.BackupFileName = strings.ReplaceAll(cfg.BackupFileName, "{{timestamp}}", now.UTC().Format("20060102T150405Z"))
+	cfg.BackupFileName = cfg.ExpandBackupFileName(now)
 	if err := validateBasename(cfg.BackupFileName); err != nil {
 		return Config{}, fmt.Errorf("invalid BACKUP_FILE_NAME: %w", err)
 	}
@@ -140,21 +141,14 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 		cfg.TmpDir = os.TempDir()
 	}
 
-	if rawTimeout := strings.TrimSpace(getenv("BACKUP_COMMAND_TIMEOUT")); rawTimeout != "" {
-		d, err := time.ParseDuration(rawTimeout)
-		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("invalid BACKUP_COMMAND_TIMEOUT %q: must be a positive duration", rawTimeout)
-		}
-		cfg.CommandTimeout = d
+	cfg.CommandTimeout, err = parsePositiveDurationEnv(getenv, "BACKUP_COMMAND_TIMEOUT", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
 	}
 
-	cfg.HeartbeatInterval = 5 * time.Minute
-	if rawHB := strings.TrimSpace(getenv("HEARTBEAT_INTERVAL")); rawHB != "" {
-		d, err := time.ParseDuration(rawHB)
-		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("invalid HEARTBEAT_INTERVAL %q: must be a positive duration", rawHB)
-		}
-		cfg.HeartbeatInterval = d
+	cfg.HeartbeatInterval, err = parsePositiveDurationEnv(getenv, "HEARTBEAT_INTERVAL", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
 	}
 
 	if rawThresh := strings.TrimSpace(getenv("S3_MULTIPART_THRESHOLD_MB")); rawThresh != "" {
@@ -190,6 +184,27 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	}
 
 	return cfg, nil
+}
+
+// ExpandBackupFileName expands {{timestamp}} in BackupFileNameTemplate using the given time in UTC.
+func (c Config) ExpandBackupFileName(now time.Time) string {
+	tmpl := c.BackupFileNameTemplate
+	if tmpl == "" {
+		return c.BackupFileName
+	}
+	return strings.ReplaceAll(tmpl, "{{timestamp}}", now.UTC().Format("20060102T150405Z"))
+}
+
+func parsePositiveDurationEnv(getenv func(string) string, key string, defaultVal time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return defaultVal, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be a positive duration", key, raw)
+	}
+	return d, nil
 }
 
 func validateBasename(name string) error {

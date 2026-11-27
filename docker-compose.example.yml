@@ -13,7 +13,7 @@ services:
       BACKUP_KEY: "replace-with-project-backup-key"
       AGENT_MODE: "both"
       TRIGGER_TOKEN: "replace-with-trigger-token"
-      BACKUP_CRON: "0 2 * * *"
+      BACKUP_SCHEDULE: "0 2 * * *"
       LISTEN_ADDR: ":9090"
       BACKUP_FILE_NAME: "laravel-{{timestamp}}.tar.gz"
       BACKUP_COMMAND: >-
