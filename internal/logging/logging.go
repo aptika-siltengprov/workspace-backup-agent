@@ -18,7 +18,7 @@ var (
 // New creates a structured slog.Logger with secret redaction.
 func New(format, level string, w io.Writer, secrets ...string) *slog.Logger {
 	if w == nil {
-		w = io.Discard
+		return slog.New(slog.DiscardHandler)
 	}
 	var lvl slog.Level
 	switch strings.ToLower(level) {
@@ -50,7 +50,7 @@ func New(format, level string, w io.Writer, secrets ...string) *slog.Logger {
 	}
 
 	var handler slog.Handler
-	if strings.ToLower(format) == "json" {
+	if strings.EqualFold(format, "json") {
 		handler = slog.NewJSONHandler(w, opts)
 	} else {
 		handler = slog.NewTextHandler(w, opts)

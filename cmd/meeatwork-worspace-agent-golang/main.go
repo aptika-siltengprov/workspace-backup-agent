@@ -24,17 +24,12 @@ func main() {
 	}
 }
 
+const usageLine = "usage: meeatwork-worspace-agent-golang [serve|run]"
+
 func run(ctx context.Context, args []string, getenv func(string) string, now func() time.Time, stdout, stderr io.Writer) int {
-	subcommand := "serve"
-	if len(args) > 1 {
-		fmt.Fprintln(stderr, "usage: meeatwork-worspace-agent-golang [serve|run]")
-		return 2
-	}
-	if len(args) == 1 {
-		subcommand = args[0]
-	}
-	if subcommand != "run" && subcommand != "serve" {
-		fmt.Fprintln(stderr, "usage: meeatwork-worspace-agent-golang [serve|run]")
+	subcommand, ok := parseSubcommand(args)
+	if !ok {
+		fmt.Fprintln(stderr, usageLine)
 		return 2
 	}
 
@@ -47,17 +42,29 @@ func run(ctx context.Context, args []string, getenv func(string) string, now fun
 	logger := logging.New(cfg.LogFormat, cfg.LogLevel, stdout, cfg.BackupKey, cfg.TriggerToken)
 	client := protocol.NewClient(cfg.MonitorURL, cfg.BackupKey, nil)
 
-	if subcommand == "run" {
+	switch subcommand {
+	case "run":
 		if err := agent.RunOnce(ctx, cfg, client, logger); err != nil {
 			logger.Error("backup job failed", "err", err)
 			return 1
 		}
-		return 0
-	}
-
-	if err := agent.Serve(ctx, cfg, client, logger); err != nil {
-		logger.Error("serve failed", "err", err)
-		return 1
+	case "serve":
+		if err := agent.Serve(ctx, cfg, client, logger); err != nil {
+			logger.Error("serve failed", "err", err)
+			return 1
+		}
 	}
 	return 0
+}
+
+func parseSubcommand(args []string) (string, bool) {
+	switch len(args) {
+	case 0:
+		return "serve", true
+	case 1:
+		if args[0] == "run" || args[0] == "serve" {
+			return args[0], true
+		}
+	}
+	return "", false
 }

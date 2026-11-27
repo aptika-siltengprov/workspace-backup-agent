@@ -88,7 +88,7 @@ func hasPossibleCalendarDay(months [13]bool, days [32]bool) bool {
 }
 
 func parseField(field string, minVal, maxVal int, dst []bool) error {
-	for _, part := range strings.Split(field, ",") {
+	for part := range strings.SplitSeq(field, ",") {
 		if part == "" {
 			return fmt.Errorf("empty list item in %q", field)
 		}
@@ -101,12 +101,8 @@ func parseField(field string, minVal, maxVal int, dst []bool) error {
 
 func parsePart(part string, minVal, maxVal int, dst []bool) error {
 	step := 1
-	hasStep := false
-	rangePart := part
-	if idx := strings.IndexByte(part, '/'); idx >= 0 {
-		hasStep = true
-		rangePart = part[:idx]
-		stepStr := part[idx+1:]
+	rangePart, stepStr, hasStep := strings.Cut(part, "/")
+	if hasStep {
 		n, err := strconv.Atoi(stepStr)
 		if err != nil || n <= 0 {
 			return fmt.Errorf("invalid step %q", stepStr)
@@ -115,22 +111,24 @@ func parsePart(part string, minVal, maxVal int, dst []bool) error {
 	}
 
 	var start, end int
-	if rangePart == "*" {
+	switch {
+	case rangePart == "*":
 		start, end = minVal, maxVal
-	} else if idx := strings.IndexByte(rangePart, '-'); idx >= 0 {
+	case strings.Contains(rangePart, "-"):
+		startStr, endStr, _ := strings.Cut(rangePart, "-")
 		var err error
-		start, err = strconv.Atoi(rangePart[:idx])
+		start, err = strconv.Atoi(startStr)
 		if err != nil {
 			return fmt.Errorf("invalid range start in %q", rangePart)
 		}
-		end, err = strconv.Atoi(rangePart[idx+1:])
+		end, err = strconv.Atoi(endStr)
 		if err != nil {
 			return fmt.Errorf("invalid range end in %q", rangePart)
 		}
 		if start < minVal || end > maxVal || start > end {
 			return fmt.Errorf("range %d-%d out of bounds [%d,%d]", start, end, minVal, maxVal)
 		}
-	} else {
+	default:
 		val, err := strconv.Atoi(rangePart)
 		if err != nil {
 			return fmt.Errorf("invalid value %q", rangePart)
@@ -152,11 +150,13 @@ func parsePart(part string, minVal, maxVal int, dst []bool) error {
 	return nil
 }
 
+const maxSearchYears = 8
+
 // Next returns the next UTC time strictly after `after` that matches the schedule.
 func (s *Schedule) Next(after time.Time) time.Time {
 	t := after.UTC().Truncate(time.Minute).Add(time.Minute)
 	// Search up to 8 years ahead to cover leap years including century non-leap years (e.g. 2096 -> 2104).
-	limit := t.Add(8 * 366 * 24 * time.Hour)
+	limit := t.Add(maxSearchYears * 366 * 24 * time.Hour)
 	for !t.After(limit) {
 		if !s.months[int(t.Month())] {
 			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC)

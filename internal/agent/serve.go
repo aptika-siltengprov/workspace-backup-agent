@@ -21,6 +21,14 @@ import (
 	"meeatwork-worspace-agent-golang/internal/protocol"
 )
 
+const (
+	maxTriggerBodyBytes     = 1 << 20
+	serverReadHeaderTimeout = 10 * time.Second
+	serverReadTimeout       = 15 * time.Second
+	serverIdleTimeout       = 60 * time.Second
+	serverShutdownTimeout   = 10 * time.Second
+)
+
 // storageTargetID unmarshals a JSON integer (or numeric string) storage_target_id.
 type storageTargetID int
 
@@ -33,7 +41,7 @@ func (id *storageTargetID) UnmarshalJSON(data []byte) error {
 	var num int
 	if err := json.Unmarshal(data, &num); err == nil {
 		if num <= 0 {
-			return fmt.Errorf("storage_target_id must be a positive integer")
+			return errors.New("storage_target_id must be a positive integer")
 		}
 		*id = storageTargetID(num)
 		return nil
@@ -62,28 +70,26 @@ type triggerRequest struct {
 
 // Server exposes the HTTP trigger and healthz endpoints for `serve` mode.
 type Server struct {
-	cfg     config.Config
-	client  *protocol.Client
-	logger  *slog.Logger
-	mux     *http.ServeMux
-	running atomic.Bool
-	wg      sync.WaitGroup
-	baseCtx context.Context
-	now     func() time.Time
+	cfg          config.Config
+	client       *protocol.Client
+	logger       *slog.Logger
+	mux          *http.ServeMux
+	running      atomic.Bool
+	wg           sync.WaitGroup
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+	now          func() time.Time
 }
 
 // NewServer constructs an HTTP server handler for trigger and healthz endpoints.
 func NewServer(cfg config.Config, client *protocol.Client, logger *slog.Logger) *Server {
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
 	s := &Server{
-		cfg:     cfg,
-		client:  client,
-		logger:  logger,
-		mux:     http.NewServeMux(),
-		baseCtx: context.Background(),
-		now:     time.Now,
+		cfg:        cfg,
+		client:     client,
+		logger:     defaultLogger(logger),
+		mux:        http.NewServeMux(),
+		shutdownCh: make(chan struct{}),
+		now:        time.Now,
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	if cfg.AgentMode != "self" {
@@ -95,6 +101,25 @@ func NewServer(cfg config.Config, client *protocol.Client, logger *slog.Logger) 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) newJobContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-s.shutdownCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func (s *Server) shutdown() {
+	s.shutdownOnce.Do(func() {
+		close(s.shutdownCh)
+	})
+	s.wg.Wait()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -109,19 +134,8 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req triggerRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-	req.JobID = strings.TrimSpace(req.JobID)
-	if req.JobID == "" {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	req, err := decodeTriggerRequest(w, r.Body)
+	if err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -139,8 +153,27 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.wg.Done()
 		defer s.running.Store(false)
-		s.runTriggered(s.baseCtx, req)
+		jobCtx, cancel := s.newJobContext()
+		defer cancel()
+		s.runTriggered(jobCtx, req)
 	}()
+}
+
+func decodeTriggerRequest(w http.ResponseWriter, body io.ReadCloser) (triggerRequest, error) {
+	var req triggerRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, body, maxTriggerBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return triggerRequest{}, err
+	}
+	req.JobID = strings.TrimSpace(req.JobID)
+	if req.JobID == "" {
+		return triggerRequest{}, errors.New("missing job_id")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return triggerRequest{}, errors.New("unexpected trailing data")
+	}
+	return req, nil
 }
 
 func (s *Server) authorized(header string) bool {
@@ -169,7 +202,8 @@ func (s *Server) runTriggered(ctx context.Context, req triggerRequest) {
 	}
 	s.logger.Info("triggered backup job started", "job_id", req.JobID, "file_name", cfg.BackupFileName)
 
-	if err := runJobWithHeartbeat(ctx, cfg, s.client, s.logger, req.JobID, startTime, s.now); err != nil {
+	runner := newJobRunner(cfg, s.client, s.logger, s.now)
+	if err := runner.runJobWithHeartbeat(ctx, req.JobID, startTime); err != nil {
 		s.logger.Error("triggered backup job failed", "job_id", req.JobID, "err", err)
 	}
 }
@@ -202,11 +236,40 @@ func (s *Server) RunScheduledTick(ctx context.Context) {
 		return
 	}
 
-	startTime := s.now()
-	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(startTime))
-	if err := runOnce(ctx, s.cfg, s.client, s.logger, func() time.Time { return startTime }); err != nil {
+	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(s.now()))
+	runner := newJobRunner(s.cfg, s.client, s.logger, s.now)
+	if err := runner.runOnce(ctx); err != nil {
 		s.logger.Error("scheduled backup job failed", "err", err)
 	}
+}
+
+func (s *Server) startCronLoop(ctx context.Context, sched *cron.Schedule) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			nowUTC := s.now().UTC()
+			next := sched.Next(nowUTC)
+			if next.IsZero() {
+				s.logger.Error("cron schedule has no upcoming run within search window; stopping scheduler", "schedule", s.cfg.BackupCron)
+				return
+			}
+			delay := max(0, next.Sub(nowUTC))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-s.shutdownCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+				jobCtx, cancel := s.newJobContext()
+				s.RunScheduledTick(jobCtx)
+				cancel()
+			}
+		}
+	}()
 }
 
 // Serve runs the HTTP trigger server until ctx is cancelled, then drains the server
@@ -216,24 +279,19 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 }
 
 func serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, nowFn func() time.Time) error {
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
+	logger = defaultLogger(logger)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	srv := NewServer(cfg, client, logger)
 	srv.now = nowFn
-	jobCtx, cancelJobs := context.WithCancel(context.Background())
-	defer cancelJobs()
-	srv.baseCtx = jobCtx
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		IdleTimeout:       serverIdleTimeout,
 	}
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
@@ -248,33 +306,7 @@ func serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 			_ = ln.Close()
 			return fmt.Errorf("parse BACKUP_SCHEDULE: %w", err)
 		}
-		srv.wg.Add(1)
-		go func() {
-			defer srv.wg.Done()
-			for {
-				nowUTC := nowFn().UTC()
-				next := sched.Next(nowUTC)
-				if next.IsZero() {
-					logger.Error("cron schedule has no upcoming run within search window; stopping scheduler", "schedule", cfg.BackupCron)
-					return
-				}
-				delay := next.Sub(nowUTC)
-				if delay < 0 {
-					delay = 0
-				}
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-jobCtx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-					srv.RunScheduledTick(jobCtx)
-				}
-			}
-		}()
+		srv.startCronLoop(ctx, sched)
 	}
 
 	errCh := make(chan error, 1)
@@ -288,15 +320,13 @@ func serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down trigger server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
-		cancelJobs()
-		srv.wg.Wait()
+		srv.shutdown()
 		return nil
 	case err := <-errCh:
-		cancelJobs()
-		srv.wg.Wait()
+		srv.shutdown()
 		if err != nil {
 			return fmt.Errorf("serve http: %w", err)
 		}

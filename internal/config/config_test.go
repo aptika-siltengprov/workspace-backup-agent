@@ -337,9 +337,9 @@ func TestLoadServeTriggerMode(t *testing.T) {
 			t.Fatal("expected error for missing BACKUP_CRON in self mode, got nil")
 		}
 
-		env["BACKUP_CRON"] = "not a cron"
+		env["BACKUP_SCHEDULE"] = "not a cron"
 		if _, err := config.Load("serve", func(k string) string { return env[k] }, now); err == nil {
-			t.Fatal("expected error for invalid BACKUP_CRON, got nil")
+			t.Fatal("expected error for invalid BACKUP_SCHEDULE, got nil")
 		}
 
 		env["BACKUP_SCHEDULE"] = "@daily"
