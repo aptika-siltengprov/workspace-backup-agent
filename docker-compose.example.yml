@@ -19,7 +19,7 @@ services:
       BACKUP_COMMAND: >-
         mkdir -p /tmp/stage &&
         mysqldump -h db -u app -p"$DB_PASSWORD" app > /tmp/stage/db.sql &&
-        tar -czf "$BACKUP_OUT" -C /tmp/stage db.sql -C /var/www/html storage/app &&
+        tar -czf "$BACKUP_OUTPUT_FILE" -C /tmp/stage db.sql -C /var/www/html storage/app &&
         rm -rf /tmp/stage
     volumes:
       - laravel_storage:/var/www/html/storage/app:ro
@@ -40,7 +40,7 @@ services:
       BACKUP_COMMAND: >-
         mkdir -p /tmp/stage &&
         PGPASSWORD="$DB_PASSWORD" pg_dump -h postgres -U strapi strapi > /tmp/stage/db.sql &&
-        tar -czf "$BACKUP_OUT" -C /tmp/stage db.sql -C /srv/app public/uploads &&
+        tar -czf "$BACKUP_OUTPUT_FILE" -C /tmp/stage db.sql -C /srv/app public/uploads &&
         rm -rf /tmp/stage
     volumes:
       - strapi_uploads:/srv/app/public/uploads:ro
