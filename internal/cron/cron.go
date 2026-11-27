@@ -55,11 +55,36 @@ func Parse(expr string) (*Schedule, error) {
 		return nil, fmt.Errorf("month field: %w", err)
 	}
 	s.dowWild = fields[4] == "*"
-	if err := parseField(fields[4], 0, 6, s.weekdays[:]); err != nil {
+	var dow [8]bool
+	if err := parseField(fields[4], 0, 7, dow[:]); err != nil {
 		return nil, fmt.Errorf("day-of-week field: %w", err)
+	}
+	if dow[7] {
+		dow[0] = true
+	}
+	copy(s.weekdays[:], dow[:7])
+
+	if s.dowWild && !s.domWild && !hasPossibleCalendarDay(s.months, s.days) {
+		return nil, fmt.Errorf("schedule %q matches no valid calendar date", expr)
 	}
 
 	return &s, nil
+}
+
+var maxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+func hasPossibleCalendarDay(months [13]bool, days [32]bool) bool {
+	for m := 1; m <= 12; m++ {
+		if !months[m] {
+			continue
+		}
+		for d := 1; d <= maxDaysInMonth[m]; d++ {
+			if days[d] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func parseField(field string, minVal, maxVal int, dst []bool) error {
@@ -76,8 +101,10 @@ func parseField(field string, minVal, maxVal int, dst []bool) error {
 
 func parsePart(part string, minVal, maxVal int, dst []bool) error {
 	step := 1
+	hasStep := false
 	rangePart := part
 	if idx := strings.IndexByte(part, '/'); idx >= 0 {
+		hasStep = true
 		rangePart = part[:idx]
 		stepStr := part[idx+1:]
 		n, err := strconv.Atoi(stepStr)
@@ -111,7 +138,12 @@ func parsePart(part string, minVal, maxVal int, dst []bool) error {
 		if val < minVal || val > maxVal {
 			return fmt.Errorf("value %d out of bounds [%d,%d]", val, minVal, maxVal)
 		}
-		start, end = val, val
+		start = val
+		if hasStep {
+			end = maxVal
+		} else {
+			end = val
+		}
 	}
 
 	for v := start; v <= end; v += step {
@@ -123,8 +155,8 @@ func parsePart(part string, minVal, maxVal int, dst []bool) error {
 // Next returns the next UTC time strictly after `after` that matches the schedule.
 func (s *Schedule) Next(after time.Time) time.Time {
 	t := after.UTC().Truncate(time.Minute).Add(time.Minute)
-	// Search up to 4 years ahead to cover leap years.
-	limit := t.Add(4 * 366 * 24 * time.Hour)
+	// Search up to 8 years ahead to cover leap years including century non-leap years (e.g. 2096 -> 2104).
+	limit := t.Add(8 * 366 * 24 * time.Hour)
 	for !t.After(limit) {
 		if !s.months[int(t.Month())] {
 			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC)

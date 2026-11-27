@@ -21,7 +21,7 @@ type Config struct {
 	BackupFileName            string
 	BackupFileNameTemplate    string
 	ContentType               string
-	StorageTargetID           string
+	StorageTargetID           int
 	StorageType               string
 	TmpDir                    string
 	CommandTimeout            time.Duration
@@ -36,8 +36,11 @@ type Config struct {
 	PreflightTimeout          time.Duration
 }
 
-// Load parses and validates environment variables for the given subcommand ("run").
+// Load parses and validates environment variables for the given subcommand ("run" or "serve").
 func Load(subcommand string, getenv func(string) string, now time.Time) (Config, error) {
+	if subcommand != "run" && subcommand != "serve" {
+		return Config{}, fmt.Errorf("invalid subcommand %q: must be run or serve", subcommand)
+	}
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -47,14 +50,11 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 		BackupKey:                 strings.TrimSpace(getenv("BACKUP_KEY")),
 		TriggerToken:              strings.TrimSpace(getenv("TRIGGER_TOKEN")),
 		BackupCommand:             strings.TrimSpace(getenv("BACKUP_COMMAND")),
-		BackupFileName:            strings.TrimSpace(getenv("BACKUP_FILE_NAME")),
 		ContentType:               strings.TrimSpace(getenv("BACKUP_CONTENT_TYPE")),
-		StorageTargetID:           strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")),
 		StorageType:               strings.ToLower(strings.TrimSpace(getenv("BACKUP_STORAGE_TYPE"))),
 		TmpDir:                    strings.TrimSpace(getenv("BACKUP_TMP_DIR")),
 		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT"))),
 		LogLevel:                  strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))),
-		CommandTimeout:            30 * time.Minute,
 		S3MultipartThresholdBytes: 64 * 1024 * 1024,
 		S3PartSizeBytes:           16 * 1024 * 1024,
 	}
@@ -70,7 +70,7 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 	if cfg.BackupKey == "" {
 		return Config{}, errors.New("BACKUP_KEY is required")
 	}
-	if (subcommand == "run" || subcommand == "serve") && cfg.BackupCommand == "" {
+	if cfg.BackupCommand == "" {
 		return Config{}, errors.New("BACKUP_COMMAND is required")
 	}
 
@@ -95,9 +95,6 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 		}
 
 		cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_SCHEDULE"))
-		if cfg.BackupCron == "" {
-			cfg.BackupCron = strings.TrimSpace(getenv("BACKUP_CRON"))
-		}
 		if cfg.AgentMode == "self" || cfg.AgentMode == "both" {
 			if cfg.BackupCron == "" {
 				return Config{}, errors.New("BACKUP_SCHEDULE is required when AGENT_MODE is self or both")
@@ -107,7 +104,6 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 			}
 		}
 
-		var err error
 		cfg.PreflightTimeout, err = parsePositiveDurationEnv(getenv, "PREFLIGHT_TIMEOUT", 5*time.Second)
 		if err != nil {
 			return Config{}, err
@@ -127,6 +123,13 @@ func Load(subcommand string, getenv func(string) string, now time.Time) (Config,
 
 	if cfg.ContentType == "" {
 		cfg.ContentType = "application/gzip"
+	}
+	if rawTargetID := strings.TrimSpace(getenv("BACKUP_STORAGE_TARGET_ID")); rawTargetID != "" {
+		targetID, err := strconv.Atoi(rawTargetID)
+		if err != nil || targetID <= 0 {
+			return Config{}, fmt.Errorf("invalid BACKUP_STORAGE_TARGET_ID %q: must be a positive integer", rawTargetID)
+		}
+		cfg.StorageTargetID = targetID
 	}
 	if cfg.StorageType == "" {
 		cfg.StorageType = "auto"

@@ -23,10 +23,13 @@ RUN apk add --no-cache \
 
 COPY --from=builder /out/meeatwork-worspace-agent-golang /usr/local/bin/meeatwork-worspace-agent-golang
 
+RUN addgroup -S agent && adduser -S -G agent agent
+USER agent
+
 EXPOSE 9090
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-	CMD wget -qO- http://127.0.0.1:9090/healthz >/dev/null || exit 1
+	CMD sh -c 'port="${LISTEN_ADDR##*:}"; port="${port:-9090}"; wget -qO- "http://127.0.0.1:${port}/healthz" >/dev/null || exit 1'
 
 ENTRYPOINT ["/usr/local/bin/meeatwork-worspace-agent-golang"]
 CMD ["serve"]

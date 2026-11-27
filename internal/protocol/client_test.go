@@ -20,7 +20,8 @@ func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
 	var attempts atomic.Int32
 	var seenIdempotencyKey string
 	var seenAuth string
-	var seenStorageTargetID string
+	var seenStorageTargetID float64
+	var seenStorageTargetIDPresent bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/backup-jobs/start" {
@@ -41,8 +42,13 @@ func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode body: %v", err)
 		}
-		if v, ok := body["storage_target_id"].(string); ok {
+		if raw, exists := body["storage_target_id"]; exists {
+			v, ok := raw.(float64)
+			if !ok {
+				t.Fatalf("storage_target_id must be a JSON number, got %T (%v)", raw, raw)
+			}
 			seenStorageTargetID = v
+			seenStorageTargetIDPresent = true
 		}
 
 		if attempts.Add(1) == 1 {
@@ -53,7 +59,9 @@ func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
 
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"job_id": "job-abc-123",
+			"job_id":            "job-abc-123",
+			"storage_target_id": 3,
+			"path_prefix":       "12/job-abc-123/",
 		})
 	}))
 	defer srv.Close()
@@ -61,7 +69,7 @@ func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
 	client := protocol.NewClient(srv.URL, "secret-key", nil)
 	client.BaseBackoff = 5 * time.Millisecond
 
-	jobID, err := client.StartBackupJob(context.Background(), "target-1")
+	jobID, err := client.StartBackupJob(context.Background(), 3)
 	if err != nil {
 		t.Fatalf("StartBackupJob failed: %v", err)
 	}
@@ -71,12 +79,73 @@ func TestStartBackupJobRetries429AndSendsIdempotencyKey(t *testing.T) {
 	if seenAuth != "Bearer secret-key" {
 		t.Errorf("Authorization = %q, want Bearer secret-key", seenAuth)
 	}
-	if seenStorageTargetID != "target-1" {
-		t.Errorf("storage_target_id = %q, want target-1", seenStorageTargetID)
+	if !seenStorageTargetIDPresent || seenStorageTargetID != 3 {
+		t.Errorf("storage_target_id = %v (present=%v), want 3", seenStorageTargetID, seenStorageTargetIDPresent)
 	}
 	if attempts.Load() != 2 {
 		t.Errorf("attempts = %d, want 2", attempts.Load())
 	}
+}
+
+func TestStartBackupJob429HonorsRateLimitResetAndHTTPDateRetryAfter(t *testing.T) {
+	t.Run("RateLimit-Reset delta seconds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("RateLimit-Reset", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": "job-rl-1"})
+		}))
+		defer srv.Close()
+
+		client := protocol.NewClient(srv.URL, "secret-key", nil)
+		// Set large BaseBackoff so test fails fast if RateLimit-Reset: 0 is ignored.
+		client.BaseBackoff = 10 * time.Second
+
+		start := time.Now()
+		jobID, err := client.StartBackupJob(context.Background(), 0)
+		if err != nil {
+			t.Fatalf("StartBackupJob failed: %v", err)
+		}
+		if jobID != "job-rl-1" {
+			t.Fatalf("jobID = %q, want job-rl-1", jobID)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected RateLimit-Reset: 0 to retry immediately, took %v", elapsed)
+		}
+	})
+
+	t.Run("Retry-After HTTP-date in the past retries immediately", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", time.Now().Add(-5*time.Second).UTC().Format(http.TimeFormat))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": "job-ra-date"})
+		}))
+		defer srv.Close()
+
+		client := protocol.NewClient(srv.URL, "secret-key", nil)
+		client.BaseBackoff = 10 * time.Second
+
+		start := time.Now()
+		jobID, err := client.StartBackupJob(context.Background(), 0)
+		if err != nil {
+			t.Fatalf("StartBackupJob failed: %v", err)
+		}
+		if jobID != "job-ra-date" {
+			t.Fatalf("jobID = %q, want job-ra-date", jobID)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected past HTTP-date Retry-After to retry immediately, took %v", elapsed)
+		}
+	})
 }
 
 func TestRequestUploadURLAndUploadToS3(t *testing.T) {
@@ -153,8 +222,9 @@ func TestReportResultRetries503AndDetectsVerificationFailed(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "failed",
-			"error":  "verification_failed",
+			"status":         "failed",
+			"error_message":  "SHA-256 mismatch",
+			"failure_reason": "verification_failed",
 		})
 	}))
 	defer srv.Close()
@@ -169,8 +239,11 @@ func TestReportResultRetries503AndDetectsVerificationFailed(t *testing.T) {
 		FileName:        "backup.tar.gz",
 		DurationSeconds: 1.5,
 	})
-	if err == nil {
-		t.Fatal("expected error when /result returns status=failed, got nil")
+	if !errors.Is(err, protocol.ErrVerificationFailed) {
+		t.Fatalf("expected ErrVerificationFailed when /result returns status=failed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "SHA-256 mismatch") || !strings.Contains(err.Error(), "verification_failed") {
+		t.Fatalf("expected error_message and failure_reason in error, got %q", err.Error())
 	}
 	if attempts.Load() != 2 {
 		t.Errorf("attempts = %d, want 2", attempts.Load())
@@ -233,6 +306,7 @@ func TestUploadLocal(t *testing.T) {
 }
 
 func TestMultipartProtocolLifecycle(t *testing.T) {
+	const wantUploadID = "550e8400-e29b-41d4-a716-446655440000"
 	var completeCalls int
 	var s3SrvURL string
 
@@ -255,17 +329,37 @@ func TestMultipartProtocolLifecycle(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/backup-jobs/job-mp/multipart-uploads":
-			w.WriteHeader(http.StatusOK)
-		case "/api/backup-jobs/job-mp/multipart-uploads/parts":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode init body: %v", err)
+			}
+			if body["file_name"] != "backup.tar.gz" || body["content_type"] != "application/gzip" {
+				t.Fatalf("unexpected init payload: %+v", body)
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"upload_url":"` + s3SrvURL + `/part1","required_headers":{"x-amz-test":"1"}}`))
-		case "/api/backup-jobs/job-mp/multipart-uploads/complete":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"upload_id":"` + wantUploadID + `","file_path":"12/job-mp/backup.tar.gz","status":"open"}`))
+		case "/api/backup-jobs/job-mp/multipart-uploads/" + wantUploadID + "/parts":
+			var req struct {
+				PartNumbers []int `json:"part_numbers"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode parts body: %v", err)
+			}
+			if len(req.PartNumbers) != 1 || req.PartNumbers[0] != 1 {
+				t.Fatalf("unexpected part_numbers: %+v", req.PartNumbers)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"upload_id":"` + wantUploadID + `","expires_at":"2026-11-27T01:00:00.000Z","parts":[{"part_number":1,"upload_url":"` + s3SrvURL + `/part1","method":"PUT"}]}`))
+		case "/api/backup-jobs/job-mp/multipart-uploads/" + wantUploadID + "/complete":
 			completeCalls++
 			if completeCalls == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"upload_id":"` + wantUploadID + `","file_path":"12/job-mp/backup.tar.gz","etag":"etag-final","bytes_uploaded":10}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -273,18 +367,21 @@ func TestMultipartProtocolLifecycle(t *testing.T) {
 	defer mgrSrv.Close()
 
 	client := protocol.NewClient(mgrSrv.URL, "secret-key", nil)
+	client.BaseBackoff = 5 * time.Millisecond
 	ctx := context.Background()
 
-	if err := client.InitiateMultipartUpload(ctx, "job-mp", protocol.UploadURLRequest{
-		FileName:      "backup.tar.gz",
-		ContentType:   "application/gzip",
-		ContentLength: 1024,
-		SHA256:        "abc",
-	}); err != nil {
+	uploadID, err := client.InitiateMultipartUpload(ctx, "job-mp", protocol.MultipartInitRequest{
+		FileName:    "backup.tar.gz",
+		ContentType: "application/gzip",
+	})
+	if err != nil {
 		t.Fatalf("InitiateMultipartUpload failed: %v", err)
 	}
+	if uploadID != wantUploadID {
+		t.Fatalf("uploadID = %q, want %q", uploadID, wantUploadID)
+	}
 
-	grant, err := client.RequestPartUploadURL(ctx, "job-mp", 1)
+	grant, err := client.RequestPartUploadURL(ctx, "job-mp", uploadID, 1)
 	if err != nil {
 		t.Fatalf("RequestPartUploadURL failed: %v", err)
 	}
@@ -297,7 +394,7 @@ func TestMultipartProtocolLifecycle(t *testing.T) {
 		t.Fatalf("etag = %q, want %q", etag, `"etag-part-1"`)
 	}
 
-	if err := client.CompleteMultipartUpload(ctx, "job-mp", []protocol.CompletedPart{{PartNumber: 1, ETag: etag}}); err != nil {
+	if err := client.CompleteMultipartUpload(ctx, "job-mp", uploadID, []protocol.CompletedPart{{PartNumber: 1, ETag: etag}}); err != nil {
 		t.Fatalf("CompleteMultipartUpload failed: %v", err)
 	}
 	if completeCalls != 2 {
@@ -307,7 +404,7 @@ func TestMultipartProtocolLifecycle(t *testing.T) {
 
 func TestAbortMultipartUploadBenign409(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/backup-jobs/job-abort/multipart-uploads/abort" {
+		if r.URL.Path != "/api/backup-jobs/job-abort/multipart-uploads/up-123/abort" {
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
 		w.WriteHeader(http.StatusConflict)
@@ -315,7 +412,7 @@ func TestAbortMultipartUploadBenign409(t *testing.T) {
 	defer srv.Close()
 
 	client := protocol.NewClient(srv.URL, "secret-key", nil)
-	if err := client.AbortMultipartUpload(context.Background(), "job-abort"); err != nil {
+	if err := client.AbortMultipartUpload(context.Background(), "job-abort", "up-123"); err != nil {
 		t.Fatalf("expected 409 abort to be benign, got: %v", err)
 	}
 }
@@ -388,5 +485,107 @@ func TestCheckActiveBackup(t *testing.T) {
 	_, err = client.CheckActiveBackup(context.Background())
 	if err == nil {
 		t.Fatal("500 Internal Server Error: expected error, got nil")
+	}
+}
+
+func TestClientUploadTimeoutAndJobIDEscaping(t *testing.T) {
+	c := protocol.NewClient("https://example.com", "k", nil)
+	if c.HTTPClient.Timeout != 60*time.Second {
+		t.Fatalf("HTTPClient.Timeout = %v, want 60s", c.HTTPClient.Timeout)
+	}
+	if c.UploadHTTPClient == nil || c.UploadHTTPClient.Timeout != 0 {
+		t.Fatalf("UploadHTTPClient.Timeout = %v, want 0 (no whole-body timeout)", c.UploadHTTPClient)
+	}
+
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.RawPath)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/upload-url"):
+			_ = json.NewEncoder(w).Encode(protocol.UploadGrant{UploadURL: "https://s3.example.com/u"})
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "failed", "error": "sha mismatch"})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "k", nil)
+	rawJobID := "job/with?special"
+	if _, err := client.RequestUploadURL(context.Background(), rawJobID, protocol.UploadURLRequest{FileName: "a.tar.gz"}); err != nil {
+		t.Fatalf("RequestUploadURL failed: %v", err)
+	}
+	if err := client.UploadLocal(context.Background(), rawJobID, "a.tar.gz", "application/gzip", "abc", strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("UploadLocal failed: %v", err)
+	}
+	err := client.ReportResult(context.Background(), rawJobID, protocol.ResultRequest{Status: "success"})
+	if !errors.Is(err, protocol.ErrVerificationFailed) {
+		t.Fatalf("expected ErrVerificationFailed, got %v", err)
+	}
+	if len(paths) != 3 {
+		t.Fatalf("recorded %d paths, want 3", len(paths))
+	}
+	for _, p := range paths {
+		if !strings.Contains(p, "job%2Fwith%3Fspecial") {
+			t.Fatalf("expected escaped jobID in RawPath, got %q", p)
+		}
+	}
+}
+
+func TestExhaustedRetriesPreserveStatusError(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"overloaded"}`))
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	client.BaseBackoff = time.Microsecond
+	client.MaxRetries = 2
+	err := client.ReportResult(context.Background(), "job-1", protocol.ResultRequest{Status: "success"})
+	var se *protocol.StatusError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected wrapped *StatusError on exhausted retries, got %v", err)
+	}
+	if se.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("StatusCode = %d, want 503", se.StatusCode)
+	}
+	if !strings.Contains(se.Body, "overloaded") {
+		t.Fatalf("StatusError.Body = %q, expected 'overloaded'", se.Body)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts.Load())
+	}
+}
+
+func TestStartBackupJobRetries503WithSameIdempotencyKey(t *testing.T) {
+	var attempts atomic.Int32
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"job_id":"job-503-ok"}`))
+	}))
+	defer srv.Close()
+
+	client := protocol.NewClient(srv.URL, "secret-key", nil)
+	client.BaseBackoff = time.Millisecond
+
+	jobID, err := client.StartBackupJob(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("StartBackupJob failed: %v", err)
+	}
+	if jobID != "job-503-ok" {
+		t.Fatalf("jobID = %q, want job-503-ok", jobID)
+	}
+	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("expected identical non-empty Idempotency-Key across 503 retry, got %v", keys)
 	}
 }

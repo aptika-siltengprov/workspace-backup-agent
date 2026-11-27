@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -85,7 +86,7 @@ func TestTriggerServer(t *testing.T) {
 				mu.Unlock()
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"ok":true}`))
-			case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-42/upload":
+			case r.Method == http.MethodPut && r.URL.Path == "/api/backup-jobs/job-42/upload":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/api/backup-jobs/job-42/result":
@@ -123,13 +124,16 @@ func TestTriggerServer(t *testing.T) {
 		client := protocol.NewClient(monitor.URL, cfg.BackupKey, monitor.Client())
 		srv := agent.NewServer(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-		body, _ := json.Marshal(map[string]string{"job_id": "job-42", "storage_target_id": "st-1"})
+		body, _ := json.Marshal(map[string]any{"job_id": "job-42", "storage_target_id": 3})
 		req := httptest.NewRequest(http.MethodPost, "/api/backup/trigger", bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer secret")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("first trigger status = %d, want 202", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("trigger Content-Type = %q, want application/json", ct)
 		}
 
 		// Second concurrent trigger must return 409 Conflict.
@@ -307,7 +311,7 @@ func TestScheduledTick_Success(t *testing.T) {
 
 	client := protocol.NewClient(api.URL, "key", nil)
 	cfg := config.Config{
-		BackupCommand:     "echo hello > \"$BACKUP_OUTPUT_PATH\"",
+		BackupCommand:     "echo hello > \"$BACKUP_OUTPUT_FILE\"",
 		BackupFileName:    "test.tar.gz",
 		ContentType:       "application/gzip",
 		StorageType:       "local",
@@ -323,5 +327,120 @@ func TestScheduledTick_Success(t *testing.T) {
 
 	if !preflightCalled.Load() || !startCalled.Load() || !resultCalled.Load() {
 		t.Fatalf("expected preflight=%v start=%v result=%v", preflightCalled.Load(), startCalled.Load(), resultCalled.Load())
+	}
+}
+
+func TestTriggerRejectsUnknownFieldsAndTrailingJSON(t *testing.T) {
+	srv := agent.NewServer(config.Config{
+		AgentMode:    "trigger",
+		TriggerToken: "secret",
+	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	for _, body := range []string{
+		`{"job_id":"j1","extra":1}`,
+		`{"job_id":"j1"}{"extra":2}`,
+		`{"job_id":"j1","storage_target_id":"not-an-int"}`,
+		`{"job_id":"j1","storage_target_id":0}`,
+		`{"job_id":"j1","storage_target_id":3.5}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/backup/trigger", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %s: status = %d, want 400", body, rec.Code)
+		}
+	}
+}
+
+func TestScheduledTick_LocalSingleFlightAndAuthError(t *testing.T) {
+	t.Run("401 preflight logs error and skips", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer api.Close()
+
+		srv := agent.NewServer(config.Config{
+			PreflightTimeout: time.Second,
+			AgentMode:        "self",
+		}, protocol.NewClient(api.URL, "bad-key", nil), logger)
+		srv.RunScheduledTick(context.Background())
+
+		if !strings.Contains(logBuf.String(), "level=ERROR") || !strings.Contains(logBuf.String(), "unauthorized") {
+			t.Fatalf("expected ERROR log for 401 preflight, got %s", logBuf.String())
+		}
+	})
+
+	t.Run("local single-flight skips scheduled tick", func(t *testing.T) {
+		var preflightCalled atomic.Bool
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/backup-jobs/active":
+				preflightCalled.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			case "/api/backup-jobs/job-busy/heartbeat":
+				w.WriteHeader(http.StatusOK)
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+			case "/api/backup-jobs/job-busy/upload":
+				<-release
+				w.WriteHeader(http.StatusOK)
+			case "/api/backup-jobs/job-busy/result":
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer api.Close()
+
+		cfg := config.Config{
+			MonitorURL:        api.URL,
+			BackupKey:         "key",
+			TriggerToken:      "secret",
+			BackupCommand:     "echo hi > \"$BACKUP_OUTPUT_FILE\"",
+			BackupFileName:    "a.tar.gz",
+			ContentType:       "application/gzip",
+			StorageType:       "local",
+			TmpDir:            t.TempDir(),
+			CommandTimeout:    5 * time.Second,
+			HeartbeatInterval: time.Minute,
+			PreflightTimeout:  time.Second,
+			AgentMode:         "both",
+		}
+		srv := agent.NewServer(cfg, protocol.NewClient(api.URL, "key", nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/backup/trigger", bytes.NewBufferString(`{"job_id":"job-busy"}`))
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("trigger status = %d, want 202", rec.Code)
+		}
+
+		<-started
+		srv.RunScheduledTick(context.Background())
+		close(release)
+
+		if preflightCalled.Load() {
+			t.Fatal("expected scheduled tick to skip on local single-flight before calling preflight")
+		}
+	})
+}
+
+func TestNewServerNilLoggerDoesNotPanic(t *testing.T) {
+	srv := agent.NewServer(config.Config{AgentMode: "trigger", TriggerToken: "secret"}, nil, nil)
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", rec.Code)
 	}
 }

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,9 +21,43 @@ import (
 	"meeatwork-worspace-agent-golang/internal/protocol"
 )
 
+// storageTargetID unmarshals a JSON integer (or numeric string) storage_target_id.
+type storageTargetID int
+
+func (id *storageTargetID) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*id = 0
+		return nil
+	}
+	var num int
+	if err := json.Unmarshal(data, &num); err == nil {
+		if num <= 0 {
+			return fmt.Errorf("storage_target_id must be a positive integer")
+		}
+		*id = storageTargetID(num)
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		str = strings.TrimSpace(str)
+		if str == "" {
+			*id = 0
+			return nil
+		}
+		parsed, err := strconv.Atoi(str)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("storage_target_id must be a positive integer: %q", str)
+		}
+		*id = storageTargetID(parsed)
+		return nil
+	}
+	return fmt.Errorf("invalid storage_target_id: %s", trimmed)
+}
+
 type triggerRequest struct {
-	JobID           string `json:"job_id"`
-	StorageTargetID string `json:"storage_target_id"`
+	JobID           string          `json:"job_id"`
+	StorageTargetID storageTargetID `json:"storage_target_id"`
 }
 
 // Server exposes the HTTP trigger and healthz endpoints for `serve` mode.
@@ -33,16 +69,21 @@ type Server struct {
 	running atomic.Bool
 	wg      sync.WaitGroup
 	baseCtx context.Context
+	now     func() time.Time
 }
 
 // NewServer constructs an HTTP server handler for trigger and healthz endpoints.
 func NewServer(cfg config.Config, client *protocol.Client, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	s := &Server{
 		cfg:     cfg,
 		client:  client,
 		logger:  logger,
 		mux:     http.NewServeMux(),
 		baseCtx: context.Background(),
+		now:     time.Now,
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	if cfg.AgentMode != "self" {
@@ -57,6 +98,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
 }
@@ -69,7 +111,17 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 
 	var req triggerRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := dec.Decode(&req); err != nil || strings.TrimSpace(req.JobID) == "" {
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	req.JobID = strings.TrimSpace(req.JobID)
+	if req.JobID == "" {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -79,6 +131,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte(`{"accepted":true}` + "\n"))
 
@@ -103,7 +156,7 @@ func (s *Server) authorized(header string) bool {
 }
 
 func (s *Server) runTriggered(ctx context.Context, req triggerRequest) {
-	startTime := time.Now()
+	startTime := s.now()
 	if err := s.client.Heartbeat(ctx, req.JobID); err != nil {
 		s.logger.Warn("initial heartbeat failed; aborting triggered job", "job_id", req.JobID, "err", err)
 		return
@@ -111,12 +164,12 @@ func (s *Server) runTriggered(ctx context.Context, req triggerRequest) {
 
 	cfg := s.cfg
 	cfg.BackupFileName = cfg.ExpandBackupFileName(startTime)
-	if req.StorageTargetID != "" {
-		cfg.StorageTargetID = req.StorageTargetID
+	if req.StorageTargetID > 0 {
+		cfg.StorageTargetID = int(req.StorageTargetID)
 	}
 	s.logger.Info("triggered backup job started", "job_id", req.JobID, "file_name", cfg.BackupFileName)
 
-	if err := runJobWithHeartbeat(ctx, cfg, s.client, s.logger, req.JobID, startTime); err != nil {
+	if err := runJobWithHeartbeat(ctx, cfg, s.client, s.logger, req.JobID, startTime, s.now); err != nil {
 		s.logger.Error("triggered backup job failed", "job_id", req.JobID, "err", err)
 	}
 }
@@ -136,7 +189,12 @@ func (s *Server) RunScheduledTick(ctx context.Context) {
 
 	active, err := s.client.CheckActiveBackup(pfCtx)
 	if err != nil {
-		s.logger.Warn("skipping scheduled backup: pre-flight check failed", "err", err)
+		var se *protocol.StatusError
+		if errors.As(err, &se) && (se.StatusCode == http.StatusUnauthorized || se.StatusCode == http.StatusForbidden) {
+			s.logger.Error("skipping scheduled backup: pre-flight check unauthorized (check BACKUP_KEY)", "status", se.StatusCode, "err", err)
+		} else {
+			s.logger.Warn("skipping scheduled backup: pre-flight check failed", "err", err)
+		}
 		return
 	}
 	if active {
@@ -144,8 +202,9 @@ func (s *Server) RunScheduledTick(ctx context.Context) {
 		return
 	}
 
-	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(time.Now()))
-	if err := RunOnce(ctx, s.cfg, s.client, s.logger); err != nil {
+	startTime := s.now()
+	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(startTime))
+	if err := runOnce(ctx, s.cfg, s.client, s.logger, func() time.Time { return startTime }); err != nil {
 		s.logger.Error("scheduled backup job failed", "err", err)
 	}
 }
@@ -153,7 +212,18 @@ func (s *Server) RunScheduledTick(ctx context.Context) {
 // Serve runs the HTTP trigger server until ctx is cancelled, then drains the server
 // and waits for any active triggered job to finish best-effort cleanup.
 func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
+	return serve(ctx, cfg, client, logger, time.Now)
+}
+
+func serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, nowFn func() time.Time) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	srv := NewServer(cfg, client, logger)
+	srv.now = nowFn
 	jobCtx, cancelJobs := context.WithCancel(context.Background())
 	defer cancelJobs()
 	srv.baseCtx = jobCtx
@@ -162,6 +232,8 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
@@ -174,16 +246,28 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 		sched, err := cron.Parse(cfg.BackupCron)
 		if err != nil {
 			_ = ln.Close()
-			return fmt.Errorf("parse BACKUP_CRON: %w", err)
+			return fmt.Errorf("parse BACKUP_SCHEDULE: %w", err)
 		}
 		srv.wg.Add(1)
 		go func() {
 			defer srv.wg.Done()
 			for {
-				next := sched.Next(time.Now().UTC())
-				timer := time.NewTimer(time.Until(next))
+				nowUTC := nowFn().UTC()
+				next := sched.Next(nowUTC)
+				if next.IsZero() {
+					logger.Error("cron schedule has no upcoming run within search window; stopping scheduler", "schedule", cfg.BackupCron)
+					return
+				}
+				delay := next.Sub(nowUTC)
+				if delay < 0 {
+					delay = 0
+				}
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-jobCtx.Done():
 					timer.Stop()
 					return
 				case <-timer.C:
@@ -213,6 +297,9 @@ func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logg
 	case err := <-errCh:
 		cancelJobs()
 		srv.wg.Wait()
-		return fmt.Errorf("serve http: %w", err)
+		if err != nil {
+			return fmt.Errorf("serve http: %w", err)
+		}
+		return nil
 	}
 }

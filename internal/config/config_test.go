@@ -199,6 +199,44 @@ func TestLoadStorageType(t *testing.T) {
 	}
 }
 
+func TestLoadStorageTargetID(t *testing.T) {
+	baseEnv := func(targetID string) func(string) string {
+		env := map[string]string{
+			"BACKUP_MONITOR_URL": "http://localhost:8080",
+			"BACKUP_KEY":         "k",
+			"BACKUP_COMMAND":     "echo hi",
+		}
+		if targetID != "" {
+			env["BACKUP_STORAGE_TARGET_ID"] = targetID
+		}
+		return func(k string) string { return env[k] }
+	}
+
+	cfg, err := config.Load("run", baseEnv(""), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("unexpected error for empty BACKUP_STORAGE_TARGET_ID: %v", err)
+	}
+	if cfg.StorageTargetID != 0 {
+		t.Fatalf("StorageTargetID = %d, want 0", cfg.StorageTargetID)
+	}
+
+	cfg, err = config.Load("run", baseEnv("3"), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("unexpected error for BACKUP_STORAGE_TARGET_ID=3: %v", err)
+	}
+	if cfg.StorageTargetID != 3 {
+		t.Fatalf("StorageTargetID = %d, want 3", cfg.StorageTargetID)
+	}
+
+	for _, invalid := range []string{"0", "-2", "target-1", "3.5"} {
+		t.Run("invalid_"+invalid, func(t *testing.T) {
+			if _, err := config.Load("run", baseEnv(invalid), time.Now().UTC()); err == nil {
+				t.Fatalf("expected error for BACKUP_STORAGE_TARGET_ID=%q, got nil", invalid)
+			}
+		})
+	}
+}
+
 func TestLoadHeartbeatInterval(t *testing.T) {
 	baseEnv := func(val string) func(string) string {
 		env := map[string]string{
@@ -320,4 +358,15 @@ func TestLoadServeTriggerMode(t *testing.T) {
 			t.Fatalf("ExpandBackupFileName = %q, want backup-20261126T093005Z.tar.gz", got)
 		}
 	})
+}
+
+func TestLoadInvalidSubcommand(t *testing.T) {
+	env := map[string]string{
+		"BACKUP_MONITOR_URL": "https://meeatwork.example.ts.net",
+		"BACKUP_KEY":         "secret-key-123",
+		"BACKUP_COMMAND":     "echo ok",
+	}
+	if _, err := config.Load("invalid", func(k string) string { return env[k] }, time.Now().UTC()); err == nil {
+		t.Fatal("expected error for invalid subcommand, got nil")
+	}
 }

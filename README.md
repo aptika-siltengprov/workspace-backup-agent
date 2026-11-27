@@ -17,24 +17,24 @@ Client-side Go **Backup Agent** for the MeeAtWork backup protocol.
 
 ## Offline Policy (`skip`)
 
-In `self` and `both` modes, before running a scheduled **Backup Job**, the agent performs a **Pre-flight Check** against `BACKUP_MONITOR_URL` (bounded by `PREFLIGHT_TIMEOUT`). If the MeeAtWork monitor is unreachable, the scheduled **Backup Job** is skipped (`skip` Offline Policy) rather than failing or queuing locally, and the agent waits for the next cron tick.
+In `self` and `both` modes, before running a scheduled **Backup Job**, the **Backup Agent** checks local single-flight (skipping if a job is already running locally) and performs a **Pre-flight Check** against `BACKUP_MONITOR_URL` (bounded by `PREFLIGHT_TIMEOUT`). If the MeeAtWork manager is unreachable or returns an error (logging an explicit error on `401`/`403`), or reports an active **Backup Job** already in progress (`200 OK`), the scheduled **Backup Job** is skipped (`skip` **Offline Policy**) rather than failing or queuing locally, and the agent waits for the next cron tick.
 
 ## Environment Variables
 
 | Variable | Default | Required When | Description |
 | :--- | :--- | :--- | :--- |
-| `BACKUP_MONITOR_URL` | — | Always | Base `http://` or `https://` URL of the MeeAtWork monitor. |
-| `BACKUP_KEY` | — | Always | Project backup key (`Authorization: Bearer <BACKUP_KEY>`). |
-| `BACKUP_COMMAND` | — | `run` or `serve` | Shell command executed via `bash -o pipefail -c` to produce the backup archive at `$BACKUP_OUTPUT_FILE`. |
+| `BACKUP_MONITOR_URL` | — | Always | Base `http://` or `https://` URL of the MeeAtWork manager. |
+| `BACKUP_KEY` | — | Always | **Backup Key** (`Authorization: Bearer <BACKUP_KEY>`). |
+| `BACKUP_COMMAND` | — | `run` or `serve` | Shell command executed via `bash -o pipefail -c`; receives `BACKUP_OUTPUT_FILE`, `BACKUP_JOB_ID`, and `BACKUP_FILE_NAME` in the environment. |
 | `AGENT_MODE` | `trigger` | `serve` (optional) | One of `trigger`, `self`, `both`. |
-| `TRIGGER_TOKEN` | — | `serve` with `AGENT_MODE=trigger` or `both` | Bearer token required on `POST /api/backup/trigger`. |
+| `TRIGGER_TOKEN` | — | `serve` with `AGENT_MODE=trigger` or `both` | **Trigger Token** required on `POST /api/backup/trigger`. |
 | `BACKUP_SCHEDULE` | — | `serve` with `AGENT_MODE=self` or `both` | 5-field UTC cron expression (e.g. `0 2 * * *`). |
 | `LISTEN_ADDR` | `:9090` | `serve` (optional) | HTTP listen address for `/healthz` and `/api/backup/trigger`. |
-| `PREFLIGHT_TIMEOUT` | `5s` | `serve` (optional) | Positive Go duration for Pre-flight Check timeout. |
+| `PREFLIGHT_TIMEOUT` | `5s` | `serve` (optional) | Positive Go duration for **Pre-flight Check** timeout. |
 | `BACKUP_FILE_NAME` | `backup-{{timestamp}}.tar.gz` | Optional | Output filename (basename only; `{{timestamp}}` expands to UTC `YYYYMMDDTHHMMSSZ`). |
 | `BACKUP_CONTENT_TYPE` | `application/gzip` | Optional | MIME content type sent during upload. |
-| `BACKUP_STORAGE_TYPE` | `auto` | Optional | Upload target mode: `auto`, `s3`, or `local`. |
-| `BACKUP_STORAGE_TARGET_ID` | — | Optional | Explicit storage target ID passed to the protocol. |
+| `BACKUP_STORAGE_TYPE` | `auto` | Optional | Upload target mode: `auto` (tries S3, falls back to `local` on HTTP `400`), `s3`, or `local`. |
+| `BACKUP_STORAGE_TARGET_ID` | — | Optional | Explicit **Storage Target** ID passed to the protocol. |
 | `BACKUP_TMP_DIR` | OS temp dir | Optional | Directory for staging temporary backup archives. |
 | `BACKUP_COMMAND_TIMEOUT` | `30m` | Optional | Positive Go duration for `BACKUP_COMMAND` execution. |
 | `HEARTBEAT_INTERVAL` | `5m` | Optional | Positive Go duration between in-flight backup heartbeats. |

@@ -32,6 +32,18 @@ func TestParseAndNext(t *testing.T) {
 			want:  time.Date(2026, 11, 26, 4, 0, 0, 0, time.UTC),
 		},
 		{
+			name:  "start slash step",
+			expr:  "5/15 * * * *",
+			after: time.Date(2026, 11, 26, 10, 5, 0, 0, time.UTC),
+			want:  time.Date(2026, 11, 26, 10, 20, 0, 0, time.UTC),
+		},
+		{
+			name:  "day of week 7 as sunday",
+			expr:  "0 0 * * 7",
+			after: time.Date(2026, 11, 26, 10, 15, 0, 0, time.UTC), // Thursday
+			want:  time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),   // Sunday
+		},
+		{
 			name:  "comma list",
 			expr:  "5,30 12 * * *",
 			after: time.Date(2026, 11, 26, 12, 5, 0, 0, time.UTC),
@@ -74,6 +86,28 @@ func TestParseAndNext(t *testing.T) {
 			name:    "invalid alias",
 			expr:    "@yearly",
 			wantErr: true,
+		},
+		{
+			name:    "impossible calendar date feb 31",
+			expr:    "0 0 31 2 *",
+			wantErr: true,
+		},
+		{
+			name:    "impossible calendar date apr 31",
+			expr:    "0 0 31 4 *",
+			wantErr: true,
+		},
+		{
+			name:  "feb 31 with weekday still matches mondays in feb",
+			expr:  "0 0 31 2 1",
+			after: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
+			want:  time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:  "leap day across century non-leap year 2100",
+			expr:  "0 0 29 2 *",
+			after: time.Date(2096, 3, 1, 0, 0, 0, 0, time.UTC),
+			want:  time.Date(2104, 2, 29, 0, 0, 0, 0, time.UTC),
 		},
 	}
 

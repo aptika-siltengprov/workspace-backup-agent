@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -383,20 +385,25 @@ func TestRunOnceS3MultipartSuccessAndRetry(t *testing.T) {
 		case "/api/backup-jobs/start":
 			_, _ = w.Write([]byte(`{"job_id":"job-mp-1"}`))
 		case "/api/backup-jobs/job-mp-1/multipart-uploads":
-			w.WriteHeader(http.StatusOK)
-		case "/api/backup-jobs/job-mp-1/multipart-uploads/parts":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"upload_id":"up-mp-1","file_path":"1/job-mp-1/mp.tar.gz","status":"open"}`))
+		case "/api/backup-jobs/job-mp-1/multipart-uploads/up-mp-1/parts":
 			var req struct {
-				PartNumber int `json:"part_number"`
+				PartNumbers []int `json:"part_numbers"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			_, _ = fmt.Fprintf(w, `{"upload_url":"%s?part=%d","required_headers":{}}`, s3URL, req.PartNumber)
-		case "/api/backup-jobs/job-mp-1/multipart-uploads/complete":
+			if len(req.PartNumbers) != 1 {
+				t.Fatalf("expected 1 part number, got %v", req.PartNumbers)
+			}
+			_, _ = fmt.Fprintf(w, `{"upload_id":"up-mp-1","expires_at":"2026-11-27T01:00:00Z","parts":[{"part_number":%d,"upload_url":"%s?part=%d","method":"PUT"}]}`, req.PartNumbers[0], s3URL, req.PartNumbers[0])
+		case "/api/backup-jobs/job-mp-1/multipart-uploads/up-mp-1/complete":
 			var req struct {
 				Parts []protocol.CompletedPart `json:"parts"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			completedParts = req.Parts
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"upload_id":"up-mp-1","file_path":"1/job-mp-1/mp.tar.gz","etag":"etag-final","bytes_uploaded":10}`))
 		case "/api/backup-jobs/job-mp-1/result":
 			_ = json.NewDecoder(r.Body).Decode(&gotResult)
 			w.WriteHeader(http.StatusOK)
@@ -460,16 +467,21 @@ func TestRunOnceS3MultipartAbortOnFailure(t *testing.T) {
 		case "/api/backup-jobs/start":
 			_, _ = w.Write([]byte(`{"job_id":"job-mp-fail"}`))
 		case "/api/backup-jobs/job-mp-fail/multipart-uploads":
-			w.WriteHeader(http.StatusOK)
-		case "/api/backup-jobs/job-mp-fail/multipart-uploads/parts":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"upload_id":"up-mp-fail","file_path":"1/job-mp-fail/mp-fail.tar.gz","status":"open"}`))
+		case "/api/backup-jobs/job-mp-fail/multipart-uploads/up-mp-fail/parts":
 			var req struct {
-				PartNumber int `json:"part_number"`
+				PartNumbers []int `json:"part_numbers"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			_, _ = fmt.Fprintf(w, `{"upload_url":"%s?part=%d","required_headers":{}}`, s3URL, req.PartNumber)
-		case "/api/backup-jobs/job-mp-fail/multipart-uploads/abort":
+			if len(req.PartNumbers) != 1 {
+				t.Fatalf("expected 1 part number, got %v", req.PartNumbers)
+			}
+			_, _ = fmt.Fprintf(w, `{"upload_id":"up-mp-fail","expires_at":"2026-11-27T01:00:00Z","parts":[{"part_number":%d,"upload_url":"%s?part=%d","method":"PUT"}]}`, req.PartNumbers[0], s3URL, req.PartNumbers[0])
+		case "/api/backup-jobs/job-mp-fail/multipart-uploads/up-mp-fail/abort":
 			aborted = true
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"upload_id":"up-mp-fail","status":"aborted"}`))
 		case "/api/backup-jobs/job-mp-fail/result":
 			_ = json.NewDecoder(r.Body).Decode(&gotResult)
 			w.WriteHeader(http.StatusOK)
@@ -755,5 +767,158 @@ func TestRunOnceGracefulShutdownReportsFailure(t *testing.T) {
 	}
 	if got, _ := resultStatus.Load().(string); got != "failed" {
 		t.Fatalf("result status = %q, want failed", got)
+	}
+}
+
+func TestRunOnceEmptyOutputAndSecretsStripped(t *testing.T) {
+	var resultStatus atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-empty"})
+		case "/api/backup-jobs/job-empty/result":
+			var req protocol.ResultRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resultStatus.Store(req.Status)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("BACKUP_KEY", "top-secret-backup-key")
+	t.Setenv("TRIGGER_TOKEN", "top-secret-trigger-token")
+
+	envFile := filepath.Join(t.TempDir(), "env.txt")
+	cfg := config.Config{
+		MonitorURL:        srv.URL,
+		BackupKey:         "top-secret-backup-key",
+		TriggerToken:      "top-secret-trigger-token",
+		BackupCommand:     "env > " + envFile + " && : > \"$BACKUP_OUTPUT_FILE\"",
+		BackupFileName:    "empty.tar.gz",
+		StorageType:       "local",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    5 * time.Second,
+		HeartbeatInterval: time.Minute,
+	}
+
+	err := agent.RunOnce(context.Background(), cfg, protocol.NewClient(srv.URL, cfg.BackupKey, nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty output error, got %v", err)
+	}
+	if got, _ := resultStatus.Load().(string); got != "failed" {
+		t.Fatalf("result status = %q, want failed", got)
+	}
+
+	envBytes, readErr := os.ReadFile(envFile)
+	if readErr != nil {
+		t.Fatalf("read env file: %v", readErr)
+	}
+	envStr := string(envBytes)
+	if strings.Contains(envStr, "BACKUP_KEY=") || strings.Contains(envStr, "TRIGGER_TOKEN=") {
+		t.Fatalf("expected BACKUP_KEY and TRIGGER_TOKEN to be stripped from child env")
+	}
+}
+
+func TestRunOnceNoDuplicateResultOnVerificationFailed(t *testing.T) {
+	var resultCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-verify"})
+		case "/api/backup-jobs/job-verify/upload":
+			w.WriteHeader(http.StatusOK)
+		case "/api/backup-jobs/job-verify/result":
+			n := resultCalls.Add(1)
+			if n == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":         "failed",
+				"error_message":  "checksum mismatch",
+				"failure_reason": "verification_failed",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		MonitorURL:        srv.URL,
+		BackupKey:         "k",
+		BackupCommand:     "echo data > \"$BACKUP_OUTPUT_FILE\"",
+		BackupFileName:    "ok.tar.gz",
+		ContentType:       "application/gzip",
+		StorageType:       "local",
+		TmpDir:            t.TempDir(),
+		CommandTimeout:    5 * time.Second,
+		HeartbeatInterval: time.Minute,
+	}
+	client := protocol.NewClient(srv.URL, "k", nil)
+	client.BaseBackoff = time.Millisecond
+
+	err := agent.RunOnce(context.Background(), cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if !errors.Is(err, protocol.ErrVerificationFailed) {
+		t.Fatalf("expected ErrVerificationFailed, got %v", err)
+	}
+	if got := resultCalls.Load(); got != 2 {
+		t.Fatalf("resultCalls = %d, want 2 (1 initial 429 + 1 retry, no duplicate failed post)", got)
+	}
+}
+
+func TestRunOnceMultipart4xxDoesNotRetry(t *testing.T) {
+	var partURLCalls atomic.Int32
+	var abortCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/backup-jobs/start":
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": "job-mp-4xx"})
+		case "/api/backup-jobs/job-mp-4xx/multipart-uploads":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"upload_id":"up-4xx","file_path":"1/job-mp-4xx/big.tar.gz","status":"open"}`))
+		case "/api/backup-jobs/job-mp-4xx/multipart-uploads/up-4xx/parts":
+			partURLCalls.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+		case "/api/backup-jobs/job-mp-4xx/multipart-uploads/up-4xx/abort":
+			abortCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"upload_id":"up-4xx","status":"aborted"}`))
+		case "/api/backup-jobs/job-mp-4xx/result":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		MonitorURL:                srv.URL,
+		BackupKey:                 "k",
+		BackupCommand:             "dd if=/dev/zero of=\"$BACKUP_OUTPUT_FILE\" bs=1024 count=20 2>/dev/null",
+		BackupFileName:            "big.tar.gz",
+		ContentType:               "application/gzip",
+		StorageType:               "s3",
+		TmpDir:                    t.TempDir(),
+		CommandTimeout:            5 * time.Second,
+		HeartbeatInterval:         time.Minute,
+		S3MultipartThresholdBytes: 1024,
+		S3PartSizeBytes:           8192,
+	}
+	client := protocol.NewClient(srv.URL, "k", nil)
+	client.BaseBackoff = time.Millisecond
+
+	err := agent.RunOnce(context.Background(), cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("expected error on 400 from multipart parts, got nil")
+	}
+	if got := partURLCalls.Load(); got != 1 {
+		t.Fatalf("partURLCalls = %d, want 1 (4xx must not retry)", got)
+	}
+	if !abortCalled.Load() {
+		t.Fatal("expected multipart abort to be called")
 	}
 }

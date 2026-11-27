@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"meeatwork-worspace-agent-golang/internal/config"
@@ -22,9 +22,19 @@ import (
 	"meeatwork-worspace-agent-golang/internal/protocol"
 )
 
-// RunOnce executes a single self-initiated backup job: start -> command -> hash -> S3 single-PUT -> result.
+// RunOnce executes a single self-initiated backup job: start -> command -> hash -> upload -> result.
 func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
-	startTime := time.Now()
+	return runOnce(ctx, cfg, client, logger, time.Now)
+}
+
+func runOnce(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, nowFn func() time.Time) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	startTime := nowFn()
 	cfg.BackupFileName = cfg.ExpandBackupFileName(startTime)
 
 	jobID, err := client.StartBackupJob(ctx, cfg.StorageTargetID)
@@ -33,25 +43,35 @@ func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, lo
 	}
 	logger.Info("backup job started", "job_id", jobID, "file_name", cfg.BackupFileName)
 
-	return runJobWithHeartbeat(ctx, cfg, client, logger, jobID, startTime)
+	return runJobWithHeartbeat(ctx, cfg, client, logger, jobID, startTime, nowFn)
 }
 
-func runJobWithHeartbeat(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID string, startTime time.Time) error {
+func runJobWithHeartbeat(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID string, startTime time.Time, nowFn func() time.Time) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
 
 	stopHB := startHeartbeat(jobCtx, cancelJob, cfg.HeartbeatInterval, client, logger, jobID)
-	runErr := executeAndUpload(jobCtx, cfg, client, logger, jobID, startTime)
+	runErr := executeAndUpload(jobCtx, cfg, client, logger, jobID, startTime, nowFn)
 	stopHB()
 
 	if runErr != nil {
-		reportCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if repErr := client.ReportResult(reportCtx, jobID, protocol.ResultRequest{
-			Status:       "failed",
-			ErrorMessage: logging.Redact(runErr.Error(), cfg.BackupKey, cfg.TriggerToken),
-		}); repErr != nil {
-			logger.Warn("failed to report job failure", "job_id", jobID, "err", repErr)
+		if !errors.Is(runErr, protocol.ErrVerificationFailed) {
+			duration := max(0, nowFn().Sub(startTime).Seconds())
+			reportCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if repErr := client.ReportResult(reportCtx, jobID, protocol.ResultRequest{
+				Status:          "failed",
+				DurationSeconds: duration,
+				ErrorMessage:    logging.Redact(runErr.Error(), cfg.BackupKey, cfg.TriggerToken),
+			}); repErr != nil {
+				logger.Warn("failed to report job failure", "job_id", jobID, "err", repErr)
+			}
 		}
 		return runErr
 	}
@@ -59,7 +79,7 @@ func runJobWithHeartbeat(ctx context.Context, cfg config.Config, client *protoco
 	return nil
 }
 
-func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID string, startTime time.Time) error {
+func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, jobID string, startTime time.Time, nowFn func() time.Time) error {
 	jobDir, err := os.MkdirTemp(cfg.TmpDir, "backup-job-*")
 	if err != nil {
 		return fmt.Errorf("create temp job dir: %w", err)
@@ -83,7 +103,7 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 		return fmt.Errorf("backup output file %q is empty (0 bytes)", cfg.BackupFileName)
 	}
 
-	digest, err := fileSHA256(outputFile)
+	digest, err := fileSHA256(ctx, outputFile)
 	if err != nil {
 		return fmt.Errorf("hash backup output file: %w", err)
 	}
@@ -97,7 +117,7 @@ func executeAndUpload(ctx context.Context, cfg config.Config, client *protocol.C
 		return err
 	}
 
-	duration := time.Since(startTime).Seconds()
+	duration := max(0, nowFn().Sub(startTime).Seconds())
 	if err := client.ReportResult(ctx, jobID, protocol.ResultRequest{
 		Status:          "success",
 		BytesUploaded:   info.Size(),
@@ -137,7 +157,8 @@ func startHeartbeat(
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				reqCtx, reqCancel := context.WithTimeout(hbCtx, interval)
+				reqTimeout := min(interval, 15*time.Second)
+				reqCtx, reqCancel := context.WithTimeout(hbCtx, reqTimeout)
 				err := client.Heartbeat(reqCtx, jobID)
 				reqCancel()
 				if err == nil {
@@ -195,7 +216,7 @@ func uploadArchive(ctx context.Context, cfg config.Config, client *protocol.Clie
 	}
 
 	if cfg.S3MultipartThresholdBytes > 0 && up.size > cfg.S3MultipartThresholdBytes {
-		return uploadS3Multipart(ctx, cfg, client, logger, up, storageType, uploadReq)
+		return uploadS3Multipart(ctx, cfg, client, logger, up, storageType)
 	}
 
 	grant, err := client.RequestUploadURL(ctx, up.jobID, uploadReq)
@@ -232,16 +253,21 @@ func handleUploadInitError(
 	return fmt.Errorf("%s: %w", opErrName, err)
 }
 
-func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload, storageType string, uploadReq protocol.UploadURLRequest) error {
-	if err := client.InitiateMultipartUpload(ctx, up.jobID, uploadReq); err != nil {
+func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, up archiveUpload, storageType string) error {
+	initReq := protocol.MultipartInitRequest{
+		FileName:    cfg.BackupFileName,
+		ContentType: cfg.ContentType,
+	}
+	uploadID, err := client.InitiateMultipartUpload(ctx, up.jobID, initReq)
+	if err != nil {
 		return handleUploadInitError(ctx, cfg, client, logger, up, storageType, "s3 multipart-uploads", "initiate multipart upload", err)
 	}
 
 	abortOnErr := func() {
 		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if abortErr := client.AbortMultipartUpload(abortCtx, up.jobID); abortErr != nil {
-			logger.Warn("failed to abort multipart upload", "job_id", up.jobID, "error", abortErr)
+		if abortErr := client.AbortMultipartUpload(abortCtx, up.jobID, uploadID); abortErr != nil {
+			logger.Warn("failed to abort multipart upload", "job_id", up.jobID, "upload_id", uploadID, "err", abortErr)
 		}
 	}
 
@@ -257,14 +283,15 @@ func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.
 		partSize = 16 * 1024 * 1024
 	}
 
-	var completed []protocol.CompletedPart
+	numParts := int((up.size + partSize - 1) / partSize)
+	completed := make([]protocol.CompletedPart, 0, numParts)
 	partNum := 1
 	for offset := int64(0); offset < up.size; offset += partSize {
 		curSize := partSize
 		if offset+curSize > up.size {
 			curSize = up.size - offset
 		}
-		etag, err := uploadMultipartPartWithRetry(ctx, client, up.jobID, partNum, f, offset, curSize)
+		etag, err := uploadMultipartPartWithRetry(ctx, client, up.jobID, uploadID, partNum, f, offset, curSize)
 		if err != nil {
 			abortOnErr()
 			return fmt.Errorf("upload multipart part %d: %w", partNum, err)
@@ -273,33 +300,62 @@ func uploadS3Multipart(ctx context.Context, cfg config.Config, client *protocol.
 		partNum++
 	}
 
-	if err := client.CompleteMultipartUpload(ctx, up.jobID, completed); err != nil {
+	if err := client.CompleteMultipartUpload(ctx, up.jobID, uploadID, completed); err != nil {
 		abortOnErr()
 		return fmt.Errorf("complete multipart upload: %w", err)
 	}
 	return nil
 }
 
-func uploadMultipartPartWithRetry(ctx context.Context, client *protocol.Client, jobID string, partNum int, f *os.File, offset, length int64) (string, error) {
+func uploadMultipartPartWithRetry(ctx context.Context, client *protocol.Client, jobID, uploadID string, partNum int, f *os.File, offset, length int64) (string, error) {
 	const maxAttempts = 3
+	baseBackoff := client.BaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = 500 * time.Millisecond
+	}
+
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", fmt.Errorf("multipart part %d cancelled: %w", partNum, ctx.Err())
 		}
-		grant, err := client.RequestPartUploadURL(ctx, jobID, partNum)
+		grant, err := client.RequestPartUploadURL(ctx, jobID, uploadID, partNum)
 		if err != nil {
-			lastErr = err
-			continue
+			// RequestPartUploadURL already retries 429/5xx/network errors via doWithRetry.
+			return "", err
 		}
 		sr := io.NewSectionReader(f, offset, length)
 		etag, err := client.UploadPartToS3(ctx, grant, sr, length)
 		if err == nil {
 			return etag, nil
 		}
+		if !isTransientUploadErr(ctx, err) {
+			return "", err
+		}
 		lastErr = err
+		if attempt == maxAttempts {
+			break
+		}
+		timer := time.NewTimer(baseBackoff << (attempt - 1))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("multipart part %d backoff cancelled: %w", partNum, ctx.Err())
+		case <-timer.C:
+		}
 	}
 	return "", lastErr
+}
+
+func isTransientUploadErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var se *protocol.StatusError
+	if errors.As(err, &se) {
+		return se.StatusCode == http.StatusTooManyRequests || se.StatusCode >= 500
+	}
+	return true
 }
 
 func uploadLocalFile(ctx context.Context, cfg config.Config, client *protocol.Client, up archiveUpload) error {
@@ -320,20 +376,28 @@ func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile 
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, "bash", "-o", "pipefail", "-c", cfg.BackupCommand)
-	cmd.Env = append(os.Environ(),
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = sanitizedEnv(
 		"BACKUP_OUTPUT_FILE="+outputFile,
 		"BACKUP_JOB_ID="+jobID,
 		"BACKUP_FILE_NAME="+cfg.BackupFileName,
 	)
 
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := &tailBuffer{max: 2048}
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Run(); err != nil {
 		tail := strings.TrimSpace(stderrBuf.String())
-		if len(tail) > 2048 {
-			tail = tail[len(tail)-2048:]
-		}
 		if tail != "" {
 			return fmt.Errorf("backup command failed: %w: %s", err, tail)
 		}
@@ -342,7 +406,47 @@ func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile 
 	return nil
 }
 
-func fileSHA256(path string) (string, error) {
+func sanitizedEnv(extra ...string) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+len(extra))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "BACKUP_KEY=") ||
+			strings.HasPrefix(entry, "TRIGGER_TOKEN=") ||
+			strings.HasPrefix(entry, "BACKUP_OUTPUT_FILE=") ||
+			strings.HasPrefix(entry, "BACKUP_JOB_ID=") ||
+			strings.HasPrefix(entry, "BACKUP_FILE_NAME=") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, extra...)
+}
+
+type tailBuffer struct {
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return n, nil
+	}
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.max {
+		drop := len(b.buf) - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:b.max]
+	}
+	return n, nil
+}
+
+func (b *tailBuffer) String() string {
+	return string(b.buf)
+}
+
+func fileSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open file: %w", err)
@@ -350,8 +454,21 @@ func fileSHA256(path string) (string, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("hash file: %w", err)
+	buf := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("hash cancelled: %w", err)
+		}
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", fmt.Errorf("hash file: %w", readErr)
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
