@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +34,23 @@ func TestRunCLIValidation(t *testing.T) {
 	})
 
 	t.Run("missing config returns exit 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"run"}, emptyEnv, now, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "configuration error:") {
+			t.Fatalf("expected configuration error in stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("malformed .env returns exit 1", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("INVALID LINE\n"), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
 		var stdout, stderr bytes.Buffer
 		code := run(context.Background(), []string{"run"}, emptyEnv, now, &stdout, &stderr)
 		if code != 1 {

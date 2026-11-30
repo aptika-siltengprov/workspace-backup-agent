@@ -21,6 +21,8 @@ In `self` and `both` modes, before running a scheduled **Backup Job**, the **Bac
 
 ## Environment Variables
 
+If a `.env` file exists in the current working directory (`./.env`), the agent loads it automatically on startup before reading configuration. Existing OS environment variables always take precedence over `.env` values.
+
 | Variable | Default | Required When | Description |
 | :--- | :--- | :--- | :--- |
 | `BACKUP_MONITOR_URL` | — | Always | Base `http://` or `https://` URL of the MeeAtWork manager. |

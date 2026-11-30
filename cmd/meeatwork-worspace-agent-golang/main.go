@@ -33,6 +33,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, now fun
 		return 2
 	}
 
+	if err := config.LoadDotEnv(config.DefaultDotEnvPath); err != nil {
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 1
+	}
+
 	cfg, err := config.Load(subcommand, getenv, now().UTC())
 	if err != nil {
 		fmt.Fprintf(stderr, "configuration error: %v\n", err)
