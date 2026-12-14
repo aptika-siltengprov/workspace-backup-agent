@@ -4,8 +4,8 @@ Client-side Go **Backup Agent** for the MeeAtWork backup protocol.
 
 ## Usage: `serve` vs `run`
 
-- `meeatwork-worspace-agent-golang run` — executes a single **Backup Job** immediately and exits.
-- `meeatwork-worspace-agent-golang serve` — runs as a long-lived sidecar Backup Agent (default container command), serving `GET /healthz` and `POST /api/backup/trigger` and/or running the UTC cron scheduler depending on `AGENT_MODE`.
+- `meeatwork-worspace-agent-golang run [--config path] [--project name]` — executes a single **Backup Job** immediately and exits (or runs all configured **Projects** when using a multi-project config without `--project`).
+- `meeatwork-worspace-agent-golang serve [--config path]` — runs as a long-lived **Backup Agent** (default container command), serving `GET /healthz`, `POST /api/backup/trigger`, and `POST /api/projects/{name}/trigger` and/or running per-project UTC cron schedulers depending on `AGENT_MODE`.
 
 ## `AGENT_MODE` Options (`serve` only)
 
@@ -44,6 +44,25 @@ If a `.env` file exists in the current working directory (`./.env`), the agent l
 | `S3_PART_SIZE_MB` | `16` | Optional | Integer `>= 5` (MiB) for each S3 multipart part. |
 | `LOG_FORMAT` | `text` | Optional | Log output format: `text` or `json`. |
 | `LOG_LEVEL` | `info` | Optional | Log level: `debug`, `info`, `warn`, or `error`. |
+| `PROJECTS_CONFIG` | — | Optional | Path to a multi-project JSON config file (overridden by `--config`). When unset, single-project env vars above are used. |
+| `MAX_CONCURRENT_JOBS` | `0` (unlimited) | Optional | Non-negative integer capping concurrent **Backup Jobs** across all **Projects**. |
+
+## Multi-Project Mode (`projects.json`)
+
+A single **Backup Agent** instance can manage multiple **Projects** and backup scripts by passing `--config /path/to/projects.json` or setting `PROJECTS_CONFIG=/path/to/projects.json`. Existing single-project `.env` / environment-variable configuration remains fully backward-compatible when `PROJECTS_CONFIG` is not set.
+
+See [projects.example.json](projects.example.json) for a full example with shared `defaults`, per-project overrides, per-project `env` variables, and mixed `AGENT_MODE` settings.
+
+- **Trigger routing**:
+  - `POST /api/backup/trigger` — routes to the matching **Project** by its unique `trigger_token` (`Authorization: Bearer <trigger_token>`).
+  - `POST /api/projects/{name}/trigger` — explicitly targets the named **Project** and verifies its `trigger_token`.
+- **Concurrency & isolation**:
+  - Each **Project** is strictly single-flight (`409 Conflict` if a job is already running for that project).
+  - Different **Projects** can run concurrently up to `max_concurrent_jobs` (`MAX_CONCURRENT_JOBS`; `0` means unlimited).
+  - Each **Backup Command** receives `BACKUP_PROJECT_NAME` plus its merged per-project `env` variables, while `BACKUP_KEY` and `TRIGGER_TOKEN` are always stripped from the child process environment and redacted from logs.
+- **One-off runs**:
+  - `meeatwork-worspace-agent-golang run --config projects.json --project laravel` — runs only `laravel`.
+  - `meeatwork-worspace-agent-golang run --config projects.json` — runs all configured projects.
 
 ## Local Build & Verification
 

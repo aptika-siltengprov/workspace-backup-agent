@@ -47,6 +47,20 @@ services:
     volumes:
       - strapi_uploads:/srv/app/public/uploads:ro
 
+  # Example 3: Single Backup Agent handling multiple projects via projects.json
+  multi-backup-agent:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "100.x.y.z:9092:9090"
+    environment:
+      PROJECTS_CONFIG: "/etc/backup-agent/projects.json"
+    volumes:
+      - ./projects.example.json:/etc/backup-agent/projects.json:ro
+      - ./scripts:/scripts:ro
+      - laravel_storage:/var/www/html/storage/app:ro
+      - strapi_uploads:/srv/app/public/uploads:ro
+
 volumes:
   laravel_storage:
   strapi_uploads:

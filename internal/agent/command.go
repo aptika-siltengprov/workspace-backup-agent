@@ -25,6 +25,7 @@ var strippedEnvKeys = []string{
 	"BACKUP_OUTPUT_FILE",
 	"BACKUP_JOB_ID",
 	"BACKUP_FILE_NAME",
+	"BACKUP_PROJECT_NAME",
 }
 
 func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile string) error {
@@ -43,11 +44,15 @@ func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile 
 		return nil
 	}
 	cmd.WaitDelay = commandWaitDelay
-	cmd.Env = sanitizedEnv(
-		"BACKUP_OUTPUT_FILE="+outputFile,
-		"BACKUP_JOB_ID="+jobID,
-		"BACKUP_FILE_NAME="+cfg.BackupFileName,
-	)
+	extra := []string{
+		"BACKUP_OUTPUT_FILE=" + outputFile,
+		"BACKUP_JOB_ID=" + jobID,
+		"BACKUP_FILE_NAME=" + cfg.BackupFileName,
+	}
+	if cfg.Name != "" {
+		extra = append(extra, "BACKUP_PROJECT_NAME="+cfg.Name)
+	}
+	cmd.Env = sanitizedEnv(cfg.Env, extra...)
 
 	stderrBuf := &tailBuffer{max: stderrTailBufferBytes}
 	cmd.Stderr = stderrBuf
@@ -62,15 +67,24 @@ func runBackupCommand(ctx context.Context, cfg config.Config, jobID, outputFile 
 	return nil
 }
 
-func sanitizedEnv(extra ...string) []string {
+func sanitizedEnv(projectEnv map[string]string, extra ...string) []string {
 	env := os.Environ()
-	out := make([]string, 0, len(env)+len(extra))
+	out := make([]string, 0, len(env)+len(projectEnv)+len(extra))
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
 		if slices.Contains(strippedEnvKeys, key) {
 			continue
 		}
+		if _, overridden := projectEnv[key]; overridden {
+			continue
+		}
 		out = append(out, entry)
+	}
+	for k, v := range projectEnv {
+		if slices.Contains(strippedEnvKeys, k) {
+			continue
+		}
+		out = append(out, k+"="+v)
 	}
 	return append(out, extra...)
 }

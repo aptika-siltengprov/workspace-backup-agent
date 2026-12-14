@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"meeatwork-worspace-agent-golang/internal/config"
@@ -22,9 +23,71 @@ const (
 	hashBufferSize       = 32 * 1024
 )
 
+// ProjectEntry pairs a Project's validated Config with its MeeAtWork protocol client.
+type ProjectEntry struct {
+	Config config.Config
+	Client *protocol.Client
+}
+
 // RunOnce executes a single self-initiated backup job: start -> command -> hash -> upload -> result.
 func RunOnce(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
-	return newJobRunner(cfg, client, logger, time.Now).runOnce(ctx)
+	return newJobRunner(cfg, client, projectLogger(logger, cfg.Name), time.Now).runOnce(ctx)
+}
+
+// RunAll executes a self-initiated backup job for each configured Project,
+// respecting maxConcurrentJobs (0 means unlimited).
+func RunAll(ctx context.Context, entries []ProjectEntry, maxConcurrentJobs int, logger *slog.Logger) error {
+	if len(entries) == 0 {
+		return errors.New("no projects configured")
+	}
+	if len(entries) == 1 {
+		return RunOnce(ctx, entries[0].Config, entries[0].Client, logger)
+	}
+
+	var sem chan struct{}
+	if maxConcurrentJobs > 0 {
+		sem = make(chan struct{}, maxConcurrentJobs)
+	}
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+
+	for _, entry := range entries {
+		wg.Add(1)
+		go func(e ProjectEntry) {
+			defer wg.Done()
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("project %s: %w", e.Config.Name, ctx.Err()))
+					mu.Unlock()
+					return
+				}
+			}
+			if err := RunOnce(ctx, e.Config, e.Client, logger); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("project %s: %w", e.Config.Name, err))
+				mu.Unlock()
+			}
+		}(entry)
+	}
+
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func projectLogger(logger *slog.Logger, projectName string) *slog.Logger {
+	base := defaultLogger(logger)
+	if projectName == "" {
+		return base
+	}
+	return base.With("project", projectName)
 }
 
 type jobRunner struct {

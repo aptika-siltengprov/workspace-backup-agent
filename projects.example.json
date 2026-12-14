@@ -1,0 +1,44 @@
+{
+  "listen_addr": ":9090",
+  "log_format": "text",
+  "log_level": "info",
+  "max_concurrent_jobs": 2,
+  "defaults": {
+    "monitor_url": "https://manager.example.com",
+    "agent_mode": "both",
+    "storage_type": "auto",
+    "content_type": "application/gzip",
+    "command_timeout": "30m",
+    "heartbeat_interval": "5m",
+    "preflight_timeout": "5s",
+    "s3_multipart_threshold_mb": 64,
+    "s3_part_size_mb": 16
+  },
+  "projects": [
+    {
+      "name": "laravel",
+      "backup_key": "mw_replace_with_laravel_backup_key",
+      "trigger_token": "trig_replace_with_laravel_trigger_token",
+      "backup_schedule": "0 2 * * *",
+      "backup_file_name": "laravel-{{timestamp}}.tar.gz",
+      "backup_command": "/scripts/backup-laravel.sh",
+      "env": {
+        "DB_HOST": "mysql",
+        "DB_USER": "app",
+        "DB_NAME": "laravel",
+        "DB_PASSWORD": "replace-with-db-password"
+      }
+    },
+    {
+      "name": "strapi",
+      "backup_key": "mw_replace_with_strapi_backup_key",
+      "trigger_token": "trig_replace_with_strapi_trigger_token",
+      "agent_mode": "trigger",
+      "backup_file_name": "strapi-{{timestamp}}.tar.gz",
+      "backup_command": "mkdir -p /tmp/stage-strapi && PGPASSWORD=\"$DB_PASSWORD\" pg_dump -h postgres -U strapi strapi > /tmp/stage-strapi/db.sql && tar -czf \"$BACKUP_OUTPUT_FILE\" -C /tmp/stage-strapi db.sql -C /srv/app public/uploads && rm -rf /tmp/stage-strapi",
+      "env": {
+        "DB_PASSWORD": "replace-with-strapi-db-password"
+      }
+    }
+  ]
+}

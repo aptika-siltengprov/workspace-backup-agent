@@ -68,32 +68,66 @@ type triggerRequest struct {
 	StorageTargetID storageTargetID `json:"storage_target_id"`
 }
 
-// Server exposes the HTTP trigger and healthz endpoints for `serve` mode.
+type projectWorker struct {
+	cfg     config.Config
+	client  *protocol.Client
+	logger  *slog.Logger
+	running atomic.Bool
+}
+
+// Server exposes the HTTP trigger and healthz endpoints for `serve` mode across one or more Projects.
 type Server struct {
-	cfg          config.Config
-	client       *protocol.Client
+	projects     []*projectWorker
+	byName       map[string]*projectWorker
+	sem          chan struct{}
 	logger       *slog.Logger
 	mux          *http.ServeMux
-	running      atomic.Bool
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 	now          func() time.Time
 }
 
-// NewServer constructs an HTTP server handler for trigger and healthz endpoints.
+// NewServer constructs an HTTP server handler for a single Project.
 func NewServer(cfg config.Config, client *protocol.Client, logger *slog.Logger) *Server {
+	return NewMultiServer([]ProjectEntry{{Config: cfg, Client: client}}, 0, logger)
+}
+
+// NewMultiServer constructs an HTTP server handler for one or more Projects.
+func NewMultiServer(entries []ProjectEntry, maxConcurrentJobs int, logger *slog.Logger) *Server {
+	baseLogger := defaultLogger(logger)
 	s := &Server{
-		cfg:        cfg,
-		client:     client,
-		logger:     defaultLogger(logger),
+		projects:   make([]*projectWorker, 0, len(entries)),
+		byName:     make(map[string]*projectWorker, len(entries)),
+		logger:     baseLogger,
 		mux:        http.NewServeMux(),
 		shutdownCh: make(chan struct{}),
 		now:        time.Now,
 	}
+	if maxConcurrentJobs > 0 {
+		s.sem = make(chan struct{}, maxConcurrentJobs)
+	}
+
+	anyTrigger := false
+	for _, entry := range entries {
+		w := &projectWorker{
+			cfg:    entry.Config,
+			client: entry.Client,
+			logger: projectLogger(baseLogger, entry.Config.Name),
+		}
+		s.projects = append(s.projects, w)
+		if entry.Config.Name != "" {
+			s.byName[entry.Config.Name] = w
+		}
+		if entry.Config.AgentMode != "self" {
+			anyTrigger = true
+		}
+	}
+
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	if cfg.AgentMode != "self" {
+	if anyTrigger {
 		s.mux.HandleFunc("POST /api/backup/trigger", s.handleTrigger)
+		s.mux.HandleFunc("POST /api/projects/{name}/trigger", s.handleProjectTrigger)
 	}
 	return s
 }
@@ -122,6 +156,26 @@ func (s *Server) shutdown() {
 	s.wg.Wait()
 }
 
+func (s *Server) acquireSlot(ctx context.Context) bool {
+	if s.sem == nil {
+		return true
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-s.shutdownCh:
+		return false
+	}
+}
+
+func (s *Server) releaseSlot() {
+	if s.sem != nil {
+		<-s.sem
+	}
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -129,18 +183,54 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r.Header.Get("Authorization")) {
+	token, ok := extractBearerToken(r.Header.Get("Authorization"))
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
+	var matched *projectWorker
+	for _, p := range s.projects {
+		if p.cfg.AgentMode == "self" || p.cfg.TriggerToken == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(p.cfg.TriggerToken)) == 1 {
+			matched = p
+		}
+	}
+	if matched == nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	s.dispatchTrigger(w, r, matched)
+}
+
+func (s *Server) handleProjectTrigger(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	worker, ok := s.byName[name]
+	if !ok || worker.cfg.AgentMode == "self" {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+
+	token, ok := extractBearerToken(r.Header.Get("Authorization"))
+	if !ok || worker.cfg.TriggerToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(worker.cfg.TriggerToken)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	s.dispatchTrigger(w, r, worker)
+}
+
+func (s *Server) dispatchTrigger(w http.ResponseWriter, r *http.Request, worker *projectWorker) {
 	req, err := decodeTriggerRequest(w, r.Body)
 	if err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if !s.running.CompareAndSwap(false, true) {
+	if !worker.running.CompareAndSwap(false, true) {
 		http.Error(w, "backup job already in progress", http.StatusConflict)
 		return
 	}
@@ -152,10 +242,15 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer s.running.Store(false)
+		defer worker.running.Store(false)
 		jobCtx, cancel := s.newJobContext()
 		defer cancel()
-		s.runTriggered(jobCtx, req)
+		if !s.acquireSlot(jobCtx) {
+			worker.logger.Info("triggered backup job cancelled while waiting for concurrency slot", "job_id", req.JobID)
+			return
+		}
+		defer s.releaseSlot()
+		s.runTriggered(jobCtx, worker, req)
 	}()
 }
 
@@ -176,74 +271,94 @@ func decodeTriggerRequest(w http.ResponseWriter, body io.ReadCloser) (triggerReq
 	return req, nil
 }
 
-func (s *Server) authorized(header string) bool {
-	if s.cfg.TriggerToken == "" {
-		return false
-	}
+func extractBearerToken(header string) (string, bool) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
-		return false
+		return "", false
 	}
 	token := strings.TrimPrefix(header, prefix)
-	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.TriggerToken)) == 1
+	if token == "" {
+		return "", false
+	}
+	return token, true
 }
 
-func (s *Server) runTriggered(ctx context.Context, req triggerRequest) {
+func (s *Server) runTriggered(ctx context.Context, worker *projectWorker, req triggerRequest) {
 	startTime := s.now()
-	if err := s.client.Heartbeat(ctx, req.JobID); err != nil {
-		s.logger.Warn("initial heartbeat failed; aborting triggered job", "job_id", req.JobID, "err", err)
+	if err := worker.client.Heartbeat(ctx, req.JobID); err != nil {
+		worker.logger.Warn("initial heartbeat failed; aborting triggered job", "job_id", req.JobID, "err", err)
 		return
 	}
 
-	cfg := s.cfg
+	cfg := worker.cfg
 	cfg.BackupFileName = cfg.ExpandBackupFileName(startTime)
 	if req.StorageTargetID > 0 {
 		cfg.StorageTargetID = int(req.StorageTargetID)
 	}
-	s.logger.Info("triggered backup job started", "job_id", req.JobID, "file_name", cfg.BackupFileName)
+	worker.logger.Info("triggered backup job started", "job_id", req.JobID, "file_name", cfg.BackupFileName)
 
-	runner := newJobRunner(cfg, s.client, s.logger, s.now)
+	runner := newJobRunner(cfg, worker.client, worker.logger, s.now)
 	if err := runner.runJobWithHeartbeat(ctx, req.JobID, startTime); err != nil {
-		s.logger.Error("triggered backup job failed", "job_id", req.JobID, "err", err)
+		worker.logger.Error("triggered backup job failed", "job_id", req.JobID, "err", err)
 	}
 }
 
-// RunScheduledTick executes one scheduled backup tick: checks local single-flight,
-// runs the Pre-flight Check (applying the `skip` Offline Policy), and if clear,
-// runs a self-initiated backup job.
+// RunScheduledTick executes one scheduled backup tick for the primary (first) Project.
 func (s *Server) RunScheduledTick(ctx context.Context) {
-	if !s.running.CompareAndSwap(false, true) {
-		s.logger.Info("skipping scheduled backup: job already running locally")
+	if len(s.projects) == 0 {
 		return
 	}
-	defer s.running.Store(false)
+	s.runScheduledTick(ctx, s.projects[0])
+}
 
-	pfCtx, cancel := context.WithTimeout(ctx, s.cfg.PreflightTimeout)
+// RunProjectScheduledTick executes one scheduled backup tick for the named Project.
+func (s *Server) RunProjectScheduledTick(ctx context.Context, projectName string) {
+	worker, ok := s.byName[projectName]
+	if !ok {
+		return
+	}
+	s.runScheduledTick(ctx, worker)
+}
+
+func (s *Server) runScheduledTick(ctx context.Context, worker *projectWorker) {
+	if !worker.running.CompareAndSwap(false, true) {
+		worker.logger.Info("skipping scheduled backup: job already running locally")
+		return
+	}
+	defer worker.running.Store(false)
+
+	if !s.acquireSlot(ctx) {
+		worker.logger.Info("skipping scheduled backup: cancelled while waiting for concurrency slot")
+		return
+	}
+	defer s.releaseSlot()
+
+	pfCtx, cancel := context.WithTimeout(ctx, worker.cfg.PreflightTimeout)
 	defer cancel()
 
-	active, err := s.client.CheckActiveBackup(pfCtx)
+	active, err := worker.client.CheckActiveBackup(pfCtx)
 	if err != nil {
 		var se *protocol.StatusError
 		if errors.As(err, &se) && (se.StatusCode == http.StatusUnauthorized || se.StatusCode == http.StatusForbidden) {
-			s.logger.Error("skipping scheduled backup: pre-flight check unauthorized (check BACKUP_KEY)", "status", se.StatusCode, "err", err)
+			worker.logger.Error("skipping scheduled backup: pre-flight check unauthorized (check BACKUP_KEY)", "status", se.StatusCode, "err", err)
 		} else {
-			s.logger.Warn("skipping scheduled backup: pre-flight check failed", "err", err)
+			worker.logger.Warn("skipping scheduled backup: pre-flight check failed", "err", err)
 		}
 		return
 	}
 	if active {
-		s.logger.Info("skipping scheduled backup: active backup job exists on manager")
+		worker.logger.Info("skipping scheduled backup: active backup job exists on manager")
 		return
 	}
 
-	s.logger.Info("scheduled backup job starting", "file_name", s.cfg.ExpandBackupFileName(s.now()))
-	runner := newJobRunner(s.cfg, s.client, s.logger, s.now)
+	worker.logger.Info("scheduled backup job starting", "file_name", worker.cfg.ExpandBackupFileName(s.now()))
+	runner := newJobRunner(worker.cfg, worker.client, worker.logger, s.now)
 	if err := runner.runOnce(ctx); err != nil {
-		s.logger.Error("scheduled backup job failed", "err", err)
+		worker.logger.Error("scheduled backup job failed", "err", err)
 	}
 }
 
-func (s *Server) startCronLoop(ctx context.Context, sched *cron.Schedule) {
+func (s *Server) startCronLoop(ctx context.Context, worker *projectWorker, sched *cron.Schedule) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -251,7 +366,7 @@ func (s *Server) startCronLoop(ctx context.Context, sched *cron.Schedule) {
 			nowUTC := s.now().UTC()
 			next := sched.Next(nowUTC)
 			if next.IsZero() {
-				s.logger.Error("cron schedule has no upcoming run within search window; stopping scheduler", "schedule", s.cfg.BackupCron)
+				worker.logger.Error("cron schedule has no upcoming run within search window; stopping scheduler", "schedule", worker.cfg.BackupCron)
 				return
 			}
 			delay := max(0, next.Sub(nowUTC))
@@ -265,48 +380,66 @@ func (s *Server) startCronLoop(ctx context.Context, sched *cron.Schedule) {
 				return
 			case <-timer.C:
 				jobCtx, cancel := s.newJobContext()
-				s.RunScheduledTick(jobCtx)
+				s.runScheduledTick(jobCtx, worker)
 				cancel()
 			}
 		}
 	}()
 }
 
-// Serve runs the HTTP trigger server until ctx is cancelled, then drains the server
-// and waits for any active triggered job to finish best-effort cleanup.
+// Serve runs the HTTP trigger server and optional cron loop for a single Project.
 func Serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger) error {
 	return serve(ctx, cfg, client, logger, time.Now)
 }
 
 func serve(ctx context.Context, cfg config.Config, client *protocol.Client, logger *slog.Logger, nowFn func() time.Time) error {
+	return serveMulti(ctx, cfg.ListenAddr, []ProjectEntry{{Config: cfg, Client: client}}, 0, logger, nowFn)
+}
+
+// ServeMulti runs the HTTP trigger server and per-project cron loops until ctx is cancelled.
+func ServeMulti(ctx context.Context, listenAddr string, entries []ProjectEntry, maxConcurrentJobs int, logger *slog.Logger) error {
+	return serveMulti(ctx, listenAddr, entries, maxConcurrentJobs, logger, time.Now)
+}
+
+func serveMulti(ctx context.Context, listenAddr string, entries []ProjectEntry, maxConcurrentJobs int, logger *slog.Logger, nowFn func() time.Time) error {
 	logger = defaultLogger(logger)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	srv := NewServer(cfg, client, logger)
+	srv := NewMultiServer(entries, maxConcurrentJobs, logger)
 	srv.now = nowFn
 
+	type scheduledWorker struct {
+		worker *projectWorker
+		sched  *cron.Schedule
+	}
+	var scheduled []scheduledWorker
+	for _, w := range srv.projects {
+		if w.cfg.AgentMode == "self" || w.cfg.AgentMode == "both" {
+			sched, err := cron.Parse(w.cfg.BackupCron)
+			if err != nil {
+				return fmt.Errorf("parse backup schedule for project %q: %w", w.cfg.Name, err)
+			}
+			scheduled = append(scheduled, scheduledWorker{worker: w, sched: sched})
+		}
+	}
+
 	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
+		Addr:              listenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: serverReadHeaderTimeout,
 		ReadTimeout:       serverReadTimeout,
 		IdleTimeout:       serverIdleTimeout,
 	}
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
+		return fmt.Errorf("listen %s: %w", listenAddr, err)
 	}
-	logger.Info("listening for triggers", "addr", ln.Addr().String(), "mode", cfg.AgentMode)
+	logger.Info("listening for triggers", "addr", ln.Addr().String(), "projects", len(srv.projects), "max_concurrent_jobs", maxConcurrentJobs)
 
-	if cfg.AgentMode == "self" || cfg.AgentMode == "both" {
-		sched, err := cron.Parse(cfg.BackupCron)
-		if err != nil {
-			_ = ln.Close()
-			return fmt.Errorf("parse BACKUP_SCHEDULE: %w", err)
-		}
-		srv.startCronLoop(ctx, sched)
+	for _, sw := range scheduled {
+		srv.startCronLoop(ctx, sw.worker, sw.sched)
 	}
 
 	errCh := make(chan error, 1)

@@ -30,8 +30,9 @@ const (
 	defaultLogLevel                  = "info"
 )
 
-// Config holds validated runtime configuration for the Backup Agent.
+// Config holds validated runtime configuration for a single Project in the Backup Agent.
 type Config struct {
+	Name                      string
 	MonitorURL                string
 	BackupKey                 string
 	TriggerToken              string
@@ -52,6 +53,7 @@ type Config struct {
 	ListenAddr                string
 	BackupCron                string
 	PreflightTimeout          time.Duration
+	Env                       map[string]string
 }
 
 // Load parses and validates environment variables for the given subcommand ("run" or "serve").
@@ -234,7 +236,11 @@ func defaultString(val, fallback string) string {
 }
 
 func parsePositiveDurationEnv(getenv func(string) string, key string, defaultVal time.Duration) (time.Duration, error) {
-	raw := strings.TrimSpace(getenv(key))
+	return parsePositiveDuration(getenv(key), key, defaultVal)
+}
+
+func parsePositiveDuration(raw, key string, defaultVal time.Duration) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return defaultVal, nil
 	}
